@@ -437,7 +437,62 @@ def test_all_prompts_and_validators():
     gr_next = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["grave_removed_triggers"]
     assert "ready_this_end_phase" not in next(x for x in gr_next if x["name"] == "赫之圣女 卡尔特西娅")
 
-    # l) Sweep bundled DB across all lingering/OPD/restriction categories (0 misses)
+    # l) Multi-turn Nth-phase & skip-turn/draw/battle effects:
+    #    封印之黄金柜 (75500286), 死者供奉 (19230407), 时之封印 (35316708), 鲁莽的贪婪 (37576645), 深渊死球 (60202749)
+    cli5 = YgoProClient(db)
+    cli5.state.connected = True
+    cli5.state.stage = "dueling"
+    cli5.state.turn = 2
+    cli5.state.turn_player = 0
+    for cid in (75500286, 19230407, 35316708, 37576645, 60202749):
+        cli5.state.handle_game_message(GameMessage.CHAINING, {
+            "code": cid, "chain_player": 0, "chain_loc": CardLocation.SPELL_ZONE, "chain_seq": 0, "desc": 0,
+            "gps": GPS(0, CardLocation.SPELL_ZONE, 0, 0x1),
+        })
+        cli5.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+        cli5.state.handle_game_message(GameMessage.CHAIN_END, {})
+    r5 = {r["code"]: r for r in cli5.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]}
+    assert r5[75500286]["expire_turn"] == 6 and r5[37576645]["expire_turn"] == 6
+    assert r5[19230407]["expire_turn"] == 4 and r5[35316708]["expire_turn"] == 3 and r5[60202749]["expire_turn"] == 3
+
+    # m) Turn counters (Nibiru summon count, Triple Tactics monster-effect count), used_this_turn,
+    #    declared HINT attachment (e.g. Dimensional Barrier declaring Synchro), and "发动的回合" locks
+    cli5.state.handle_game_message(GameMessage.NEW_TURN, {"player": 1})
+    for seq in range(5):
+        cli5.state.handle_game_message(GameMessage.SPSUMMONING, {
+            "code": 20001443, "gps": GPS(1, CardLocation.MONSTER_ZONE, seq % 5, 0x1),
+        })
+    cli5.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 20001443, "chain_player": 1, "chain_loc": CardLocation.MONSTER_ZONE, "chain_seq": 0, "desc": 0,
+        "gps": GPS(1, CardLocation.MONSTER_ZONE, 0, 0x1),
+    })
+    cli5.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli5.state.handle_game_message(GameMessage.CHAIN_END, {})
+    # Dimensional Barrier (83326048) + HINT_RACE Synchro/Monster type
+    cli5.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 83326048, "chain_player": 0, "chain_loc": CardLocation.SPELL_ZONE, "chain_seq": 1, "desc": 0,
+        "gps": GPS(0, CardLocation.SPELL_ZONE, 1, 0x1),
+    })
+    cli5.state.handle_game_message(GameMessage.HINT, {"hint_type": 8, "data": 14558127})
+    cli5.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli5.state.handle_game_message(GameMessage.CHAIN_END, {})
+    # Activation-turn lock: 女武神的骑行/转生炎兽/女武神 (37343995)
+    cli5.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 37343995, "chain_player": 0, "chain_loc": CardLocation.MONSTER_ZONE, "chain_seq": 0, "desc": 0,
+        "gps": GPS(0, CardLocation.MONSTER_ZONE, 0, 0x1),
+    })
+    cli5.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli5.state.handle_game_message(GameMessage.CHAIN_END, {})
+
+    le5 = cli5.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]
+    assert le5["turn_counters"]["opp_summons"] == 5
+    assert le5["turn_counters"]["opp_monster_effects"] >= 1
+    assert "相剑师-莫邪" in le5["used_this_turn"]["opponent"]
+    r5_map = {r["name"]: r for r in le5["resolved_lingering"]}
+    assert any("14558127" in t for t in r5_map["次元障壁"]["targets"])
+    assert any("不能特殊召唤" in r["clause"] for r in le5["resolved_lingering"])
+
+    # n) Sweep bundled DB across all lingering/OPD/restriction/skip/delayed categories (0 misses)
     import re as _re
     for _pat in (
         r"这次决斗中|发动的决斗中",
@@ -445,7 +500,8 @@ def test_all_prompts_and_validators():
         r"下[一]?次的自己回合",
         r"直到下个?回合",
         r"(?:这个回合的)?结束阶段.*?(?:破坏|特殊召唤|加入手卡|除外)",
-        r"这个回合，自己(?:不是|不能|以外)",
+        r"(?:这个回合|发动的回合)，自己(?:不是|不能|以外)",
+        r"跳过",
     ):
         _rx = _re.compile(_pat)
         for _card in db.cards.values():

@@ -202,6 +202,17 @@ class DuelState:
         self.lingering_records: list[dict[str, Any]] = []
         self._recent_field_banishes: list[tuple[int, int, str, int]] = []
         self.fusion_to_grave_this_turn: set[int] = set()
+        self.used_this_turn: dict[int, list[str]] = {0: [], 1: []}
+        self.turn_counters: dict[str, int] = {
+            "me_summons": 0,
+            "opp_summons": 0,
+            "me_normal_summons": 0,
+            "opp_normal_summons": 0,
+            "me_monster_effects": 0,
+            "opp_monster_effects": 0,
+            "me_spells": 0,
+            "opp_spells": 0,
+        }
         self.last_hint = ""
         self.select_hint = ""
         self.win_info: Optional[dict[str, Any]] = None
@@ -672,20 +683,24 @@ class DuelState:
                 txt = f"Race hint: {format_race(val)}"
                 self.add_event("hint", txt)
                 self._record_global_hint(txt)
+                self._attach_hint_to_chain_or_recent(txt)
             elif ht == 7:
                 txt = f"Attribute hint: {format_attribute(val)}"
                 self.add_event("hint", txt)
                 self._record_global_hint(txt)
+                self._attach_hint_to_chain_or_recent(txt)
             elif ht in (8, 10):
                 c = self.db.get_card(val)
                 txt = f"Card shown: {c.name} ({val})"
                 self.add_event("hint", txt)
-                if ht == 8 and c.name:
+                if c.name:
                     self._record_global_hint(f"Card effect hint: {c.name} ({val})")
+                    self._attach_hint_to_chain_or_recent(f"{c.name} ({val})")
             elif ht == 9:
                 txt = f"Number hint: {val}"
                 self.add_event("hint", txt)
                 self._record_global_hint(txt)
+                self._attach_hint_to_chain_or_recent(txt)
             return
 
         if gm == GameMessage.UPDATE_DATA:
@@ -769,6 +784,9 @@ class DuelState:
             self.lingering_records = [r for r in self.lingering_records if r.get("expire_turn", 0) >= self.turn]
             self.global_hints = [h for h in self.global_hints if h.get("turn", 0) >= self.turn - 1]
             self.fusion_to_grave_this_turn.clear()
+            self.used_this_turn = {0: [], 1: []}
+            for k in self.turn_counters:
+                self.turn_counters[k] = 0
             self.add_event("new_turn", f"Turn {self.turn} ({who})")
             return
 
@@ -874,8 +892,17 @@ class DuelState:
         if gm in (GameMessage.SUMMONING, GameMessage.SPSUMMONING, GameMessage.FLIPSUMMONING):
             code = parsed["code"]
             g = parsed["gps"]
+            lp = self.local_player(g.controller)
+            if lp == 0:
+                self.turn_counters["me_summons"] += 1
+                if gm == GameMessage.SUMMONING:
+                    self.turn_counters["me_normal_summons"] += 1
+            elif lp == 1:
+                self.turn_counters["opp_summons"] += 1
+                if gm == GameMessage.SUMMONING:
+                    self.turn_counters["opp_normal_summons"] += 1
             cname = self.db.get_card(code).name if code else "Monster"
-            who = "me" if self.local_player(g.controller) == 0 else "opponent"
+            who = "me" if lp == 0 else "opponent"
             self.add_event(gm.name.lower(), f"{who} {gm.name}: {cname}")
             return
 
@@ -884,8 +911,17 @@ class DuelState:
             g = parsed["gps"]
             lp = self.local_player(parsed["chain_player"])
             self._record_seen_card(lp, code)
-            cname = self.db.get_card(code).name if code else "Card"
+            cinfo = self.db.get_card(code) if code else CardInfo()
+            cname = cinfo.name if code else "Card"
             dtxt = self.db.format_desc(parsed["desc"])
+            if lp in (0, 1):
+                if cname and cname not in self.used_this_turn[lp]:
+                    self.used_this_turn[lp].append(cname)
+                if code:
+                    if cinfo.type & 0x1:
+                        self.turn_counters["me_monster_effects" if lp == 0 else "opp_monster_effects"] += 1
+                    elif cinfo.type & 0x2:
+                        self.turn_counters["me_spells" if lp == 0 else "opp_spells"] += 1
             item = ChainItem(
                 chain_index=len(self.chains) + 1,
                 controller=lp,
@@ -2037,6 +2073,21 @@ class DuelState:
 
     # ---------- State Snapshot for Agents ----------
 
+    def _attach_hint_to_chain_or_recent(self, hint_text: str) -> None:
+        clean = hint_text.strip()
+        if not clean:
+            return
+        if self.chains:
+            ch = self.chains[-1]
+            if clean not in ch.targets:
+                ch.targets.append(clean)
+        elif self.lingering_records:
+            last_rec = self.lingering_records[-1]
+            if last_rec.get("turn") == max(1, self.turn):
+                t = last_rec.setdefault("targets", [])
+                if clean not in t:
+                    t.append(clean)
+
     def _record_global_hint(self, text: str) -> None:
         clean = text.strip()
         if not clean:
@@ -2122,9 +2173,11 @@ class DuelState:
         lingering_kw = re.compile(
             r"(这次决斗中|这场决斗中|本次决斗中|各自的决斗中|发动的决斗中|在决斗中.*?(?:只能|各能|1次)|once per Duel|for the rest of this Duel|rest of this Duel|"
             r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个主要阶段|这个阶段中|"
+            r"第\d+次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|下次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|"
+            r"跳过|skip.*?(?:Phase|turn)|"
             r"结束阶段|准备阶段|主要阶段|战斗阶段|回合结束|下个回合|下回合|下次的自己回合|"
-            r"这个回合|不能把|不能从|不能将|不能用|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
-            r"适用|全部破坏|无效并除外|直到.*除外|End Phase|Standby Phase|until the end|"
+            r"这个回合|发动的回合|不能特殊召唤|不能通常召唤|不能召唤|不能进行|不能把|不能从|不能将|不能用|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
+            r"适用|全部破坏|无效并除外|直到.*除外|受到.*?伤害|基本分|回到.*?(?:额外)?卡组|End Phase|Standby Phase|until the end|"
             r"next turn|next of your turns|cannot|for the rest of this turn|unaffected by)",
             re.IGNORECASE,
         )
@@ -2173,7 +2226,11 @@ class DuelState:
                 # Skip pure static self-only continuous body lines ("①：这张卡不会被战斗破坏。") unless granted/lingering/OPD
                 if (
                     re.search(r"只要这张卡在|^[①②③④⑤]：这张卡不会被", para)
-                    and not re.search(r"这个效果特殊召唤|作为.*?素材|这个回合|这次|下个?回合|下次的自己回合|决斗中|结束阶段|不能把|不能发动|不能从", para)
+                    and not re.search(
+                        r"这个效果特殊召唤|作为.*?素材|这个回合|发动的回合|这次|下个?回合|下次的?自己回合|"
+                        r"决斗中|结束阶段|跳过|第\d+次|不能特殊召唤|不能通常召唤|不能召唤|不能进行|不能把|不能发动|不能从",
+                        para,
+                    )
                 ):
                     i += 1
                     continue
@@ -2204,21 +2261,40 @@ class DuelState:
         full_match_text = summary_clause
         cur_turn = max(1, self.turn)
         active_phase: Optional[int] = None
+        nth_match = re.search(r"第(\d+)次的?(自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)", full_match_text)
+        skip_n_match = re.search(r"(自己|对方)?(?:的)?(?:抽卡|准备|战斗|结束|主要)?阶段跳过(\d+)次", full_match_text)
         if re.search(r"这次决斗中|这场决斗中|本次决斗中|发动的决斗中|for the rest of this Duel|rest of this Duel", full_match_text, re.IGNORECASE):
             expire_turn = 999999
             duration = "rest_of_duel"
         elif opd_kw.search(full_match_text):
             expire_turn = 999999
             duration = "once_per_duel"
+        elif skip_n_match:
+            n_skip = max(1, int(skip_n_match.group(2)))
+            expire_turn = cur_turn + 2 * n_skip
+            duration = f"until_skip_{n_skip}"
+        elif nth_match:
+            n_cnt = max(1, int(nth_match.group(1)))
+            who_turn = nth_match.group(2)
+            if who_turn == "自己":
+                expire_turn = cur_turn + (2 * n_cnt if item.controller == self.turn_player else (2 * n_cnt - 1))
+            elif who_turn == "对方":
+                expire_turn = cur_turn + ((2 * n_cnt - 1) if item.controller == self.turn_player else 2 * n_cnt)
+            else:
+                expire_turn = cur_turn + n_cnt
+            duration = f"until_nth_phase_{n_cnt}"
         elif re.search(r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个主要阶段|这个阶段中|during this Main Phase|during this Battle Phase", full_match_text, re.IGNORECASE):
             expire_turn = cur_turn
             duration = "until_phase_end"
             active_phase = self.phase
-        elif re.search(r"下次的自己回合|下一次的自己回合|next of your turns|your next turn", full_match_text, re.IGNORECASE):
+        elif re.search(r"下次的?(自己)(?:的)?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|跳过下次的?自己|next of your turns|your next turn", full_match_text, re.IGNORECASE):
             # If triggered on own turn N, next own turn is N+2; if triggered on opponent turn N, next own turn is N+1.
             expire_turn = cur_turn + (2 if item.controller == self.turn_player else 1)
             duration = "until_next_own_turn_end"
-        elif re.search(r"直到下个?回合|下个回合|下回合|next turn", full_match_text, re.IGNORECASE):
+        elif re.search(r"下次的?(对方)(?:的)?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|跳过下次的?对方", full_match_text):
+            expire_turn = cur_turn + (1 if item.controller == self.turn_player else 2)
+            duration = "until_next_opp_turn_end"
+        elif re.search(r"直到下个?回合|下个回合|下回合|下次的?(?:抽卡|准备|结束)阶段|next turn", full_match_text, re.IGNORECASE):
             expire_turn = cur_turn + 1
             duration = "until_next_turn_end"
         elif (
@@ -2372,6 +2448,18 @@ class DuelState:
             gr_triggers.append(entry)
         if gr_triggers:
             out["grave_removed_triggers"] = gr_triggers
+
+        used_turn: dict[str, list[str]] = {}
+        if self.used_this_turn[0]:
+            used_turn["me"] = list(self.used_this_turn[0])
+        if self.used_this_turn[1]:
+            used_turn["opponent"] = list(self.used_this_turn[1])
+        if used_turn:
+            out["used_this_turn"] = used_turn
+
+        nonzero_counters = {k: v for k, v in self.turn_counters.items() if v > 0}
+        if nonzero_counters:
+            out["turn_counters"] = nonzero_counters
 
         if self.global_hints:
             out["global_hints"] = list(self.global_hints)
