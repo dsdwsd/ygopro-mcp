@@ -201,6 +201,7 @@ class DuelState:
         self.global_hints: list[dict[str, Any]] = []
         self.lingering_records: list[dict[str, Any]] = []
         self._recent_field_banishes: list[tuple[int, int, str, int]] = []
+        self.fusion_to_grave_this_turn: set[int] = set()
         self.last_hint = ""
         self.select_hint = ""
         self.win_info: Optional[dict[str, Any]] = None
@@ -767,6 +768,7 @@ class DuelState:
             who = "me" if self.turn_player == 0 else "opponent"
             self.lingering_records = [r for r in self.lingering_records if r.get("expire_turn", 0) >= self.turn]
             self.global_hints = [h for h in self.global_hints if h.get("turn", 0) >= self.turn - 1]
+            self.fusion_to_grave_this_turn.clear()
             self.add_event("new_turn", f"Turn {self.turn} ({who})")
             return
 
@@ -820,9 +822,14 @@ class DuelState:
                         updated_records.append(rec)
                     self.lingering_records = updated_records
             # Track pending End-Phase grave/banish triggers (e.g. 太古的白石, 烙印融合龙, 异次元侦察机)
+            # and track Fusion monsters sent to Grave this turn (e.g. for 赫之圣女 / 白之圣女)
             if p1.location != p2.location:
                 mcode = moved.code if (moved and moved.code) else code
                 if mcode:
+                    if p2.location == CardLocation.GRAVE:
+                        minfo = self.db.get_card(mcode)
+                        if (minfo.type & 0x41) == 0x41:  # Monster + Fusion
+                            self.fusion_to_grave_this_turn.add(self.local_player(p2.controller))
                     if p1.location in (CardLocation.GRAVE, CardLocation.REMOVED):
                         lp_from = "me" if c1 == 0 else "opponent"
                         src_label = "Grave" if p1.location == CardLocation.GRAVE else "Removed"
@@ -2320,6 +2327,51 @@ class DuelState:
                 active_resolved.append(clean_r)
         if active_resolved:
             out["resolved_lingering"] = active_resolved
+
+        # Summarize Grave/Removed cards with delayed or conditional return-to-hand effects
+        # (e.g. 赫之圣女, 白之圣女, 随风旅鸟, 不可见之手 诱招天手, 三幻魔的霹雳)
+        grave_return_re = re.compile(
+            r"(?:结束阶段|准备阶段|存在的状态|被送去墓地).*?(?:墓地的这张卡|这张卡).*?(?:加入手卡|回到.*?手卡)",
+            re.IGNORECASE,
+        )
+        removed_return_re = re.compile(
+            r"(?:结束阶段|准备阶段|除外中的状态|除外状态).*?(?:除外的这张卡|这张卡).*?(?:加入手卡|回到.*?手卡)",
+            re.IGNORECASE,
+        )
+        gr_triggers: list[dict[str, Any]] = []
+        seen_gr: set[tuple[int, int, int]] = set()
+        for c in self.cards:
+            if c.code <= 0 or c.location not in (CardLocation.GRAVE, CardLocation.REMOVED):
+                continue
+            key = (c.controller, c.location, c.code)
+            if key in seen_gr:
+                continue
+            info = c.info if c.info.id else self.db.get_card(c.code)
+            desc = (info.desc or "").strip()
+            if not desc:
+                continue
+            rx = grave_return_re if c.location == CardLocation.GRAVE else removed_return_re
+            if not rx.search(desc):
+                continue
+            matched_paras = [p.strip() for p in re.split(r"[\r\n]+", desc) if p.strip() and rx.search(p)]
+            if not matched_paras:
+                continue
+            clause = "；".join(matched_paras)
+            if len(clause) > 160:
+                clause = clause[:157] + "..."
+            seen_gr.add(key)
+            entry: dict[str, Any] = {
+                "owner": "me" if c.controller == 0 else "opponent",
+                "loc": "Grave" if c.location == CardLocation.GRAVE else "Removed",
+                "code": c.code,
+                "name": info.name,
+                "clause": clause,
+            }
+            if re.search(r"融合怪兽被送去自己墓地", clause) and c.controller in self.fusion_to_grave_this_turn:
+                entry["ready_this_end_phase"] = True
+            gr_triggers.append(entry)
+        if gr_triggers:
+            out["grave_removed_triggers"] = gr_triggers
 
         if self.global_hints:
             out["global_hints"] = list(self.global_hints)

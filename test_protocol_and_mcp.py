@@ -410,7 +410,34 @@ def test_all_prompts_and_validators():
     res4_after_dd = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]
     assert all(r["name"] != "太古的白石" for r in res4_after_dd)
 
-    # k) Sweep bundled DB across all lingering/OPD/restriction categories (0 misses)
+    # k) Delayed/conditional return-to-hand in Grave/Removed:
+    #    赫之圣女 卡尔特西娅 (95515789), 白之圣女 艾克莉西娅 (55273560),
+    #    随风旅鸟×知更鸟 (18940725 in Removed), 不可见之手 诱招天手 (18321034 in Grave)
+    cli4.state.cards.extend([
+        DuelCard(controller=0, location=CardLocation.GRAVE, sequence=1, position=0x1, code=95515789),
+        DuelCard(controller=0, location=CardLocation.GRAVE, sequence=2, position=0x1, code=55273560),
+        DuelCard(controller=1, location=CardLocation.REMOVED, sequence=1, position=0x1, code=18940725),
+        DuelCard(controller=1, location=CardLocation.GRAVE, sequence=0, position=0x1, code=18321034),
+    ])
+    gr_before = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["grave_removed_triggers"]
+    gr_names = {x["name"]: x for x in gr_before}
+    assert "赫之圣女 卡尔特西娅" in gr_names and "ready_this_end_phase" not in gr_names["赫之圣女 卡尔特西娅"]
+    assert "白之圣女 艾克莉西娅" in gr_names and "随风旅鸟×知更鸟" in gr_names and "不可见之手 诱招天手" in gr_names
+    # Send a Fusion monster (冰剑龙 44146295) to controller 0's Grave -> ready_this_end_phase becomes True!
+    cli4.state.handle_game_message(GameMessage.MOVE, {
+        "code": 44146295,
+        "from_gps": GPS(0, CardLocation.MONSTER_ZONE, 4, 0x1),
+        "to_gps": GPS(0, CardLocation.GRAVE, 3, 0x1),
+    })
+    gr_ready = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["grave_removed_triggers"]
+    assert next(x for x in gr_ready if x["name"] == "赫之圣女 卡尔特西娅").get("ready_this_end_phase") is True
+    assert next(x for x in gr_ready if x["name"] == "白之圣女 艾克莉西娅").get("ready_this_end_phase") is True
+    # Next turn clears fusion_to_grave_this_turn
+    cli4.state.handle_game_message(GameMessage.NEW_TURN, {"player": 1})
+    gr_next = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["grave_removed_triggers"]
+    assert "ready_this_end_phase" not in next(x for x in gr_next if x["name"] == "赫之圣女 卡尔特西娅")
+
+    # l) Sweep bundled DB across all lingering/OPD/restriction categories (0 misses)
     import re as _re
     for _pat in (
         r"这次决斗中|发动的决斗中",
