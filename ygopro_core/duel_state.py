@@ -768,6 +768,10 @@ class DuelState:
 
         if gm == GameMessage.NEW_PHASE:
             self.phase = parsed["phase"]
+            self.lingering_records = [
+                r for r in self.lingering_records
+                if not (r.get("duration") == "until_phase_end" and r.get("active_phase") != self.phase)
+            ]
             pname = PHASE_NAMES.get(self.phase, f"Phase({self.phase})")
             self.add_event("new_phase", f"Phase -> {pname}")
             return
@@ -1973,9 +1977,10 @@ class DuelState:
         if not desc:
             return
 
-        # Extract clauses with delayed, lingering, restriction, once-per-duel, or lingering-immunity semantics
+        # Extract clauses with delayed, lingering, restriction, once-per-duel, or granted-immunity semantics
         lingering_kw = re.compile(
             r"(这次决斗中|这场决斗中|本次决斗中|各自的决斗中|发动的决斗中|在决斗中.*?(?:只能|各能|1次)|once per Duel|for the rest of this Duel|rest of this Duel|"
+            r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个主要阶段|这个阶段中|"
             r"结束阶段|准备阶段|主要阶段|战斗阶段|回合结束|下个回合|下回合|下次的自己回合|"
             r"这个回合|不能把|不能从|不能将|不能用|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
             r"适用|全部破坏|无效并除外|直到.*除外|End Phase|Standby Phase|until the end|"
@@ -1984,6 +1989,29 @@ class DuelState:
         )
         opd_kw = re.compile(r"(?:在|各自的)决斗中.*?(?:只能|各能|1次)|once per Duel", re.IGNORECASE)
         hopt_only_re = re.compile(r"^(?:这个卡名|「[^」]+」)的?(?:卡|[^。]*?效果)?1回合(?:各)?只能(?:使用|发动|适用)1次[。]?$")
+
+        def _para_matches_location(para_text: str) -> bool:
+            # Do not filter header lines (e.g. "这个卡名的①的效果在决斗中只能使用1次")
+            if re.match(r"^(?:这个卡名|「[^」]+」)", para_text) and not re.match(r"^[①②③④⑤⑥]", para_text):
+                return True
+            loc = item.location
+            if loc == CardLocation.HAND:
+                if re.search(r"把墓地的这张卡|从(?:自己)?墓地把.*?(?:包含这张卡|这张卡)|这张卡在墓地存在", para_text) and "手卡" not in para_text:
+                    return False
+                if re.search(r"只要这张卡在(?:场上|怪兽区域)存在", para_text):
+                    return False
+            elif loc in (CardLocation.GRAVE, CardLocation.REMOVED):
+                if re.search(r"(?:把|从)手卡(?:的)?这张卡|把这张卡从手卡", para_text):
+                    return False
+                if re.search(r"只要这张卡在(?:场上|怪兽区域)存在", para_text):
+                    return False
+            elif loc & CardLocation.ONFIELD:
+                if re.search(r"(?:把|从)手卡(?:的)?这张卡|把这张卡从手卡", para_text):
+                    return False
+                if re.search(r"从场上离开的场合|把墓地的这张卡|这张卡在墓地存在", para_text) and "场上" not in para_text.replace("从场上离开", ""):
+                    return False
+            return True
+
         # Split into paragraphs first so "这次决斗中，以下效果各适用。\n●...\n●..." stays grouped
         paragraphs = [p.strip() for p in re.split(r"[\r\n]+", desc) if p.strip()]
         matched: list[str] = []
@@ -1991,7 +2019,7 @@ class DuelState:
         while i < len(paragraphs):
             para = paragraphs[i]
             is_hopt_only = ("决斗中" not in para and "duel" not in para.lower()) and bool(hopt_only_re.match(para))
-            if lingering_kw.search(para) and not is_hopt_only:
+            if lingering_kw.search(para) and not is_hopt_only and _para_matches_location(para):
                 if i + 1 < len(paragraphs) and paragraphs[i + 1].lstrip().startswith("●"):
                     group = [para]
                     j = i + 1
@@ -2000,6 +2028,13 @@ class DuelState:
                         j += 1
                     matched.append(" ".join(group))
                     i = j
+                    continue
+                # Skip pure static self-only continuous body lines ("①：这张卡不会被战斗破坏。") unless granted/lingering/OPD
+                if (
+                    re.search(r"只要这张卡在|^[①②③④⑤]：这张卡不会被", para)
+                    and not re.search(r"这个效果特殊召唤|作为.*?素材|这个回合|这次|下个?回合|下次的自己回合|决斗中|结束阶段|不能把|不能发动|不能从", para)
+                ):
+                    i += 1
                     continue
                 # Within a multi-sentence paragraph, keep sentences relevant to lingering/delayed/restriction/OPD
                 sents = [s.strip() for s in re.split(r"。+", para) if s.strip()]
@@ -2027,12 +2062,17 @@ class DuelState:
 
         full_match_text = summary_clause
         cur_turn = max(1, self.turn)
+        active_phase: Optional[int] = None
         if re.search(r"这次决斗中|这场决斗中|本次决斗中|发动的决斗中|for the rest of this Duel|rest of this Duel", full_match_text, re.IGNORECASE):
             expire_turn = 999999
             duration = "rest_of_duel"
         elif opd_kw.search(full_match_text):
             expire_turn = 999999
             duration = "once_per_duel"
+        elif re.search(r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个主要阶段|这个阶段中|during this Main Phase|during this Battle Phase", full_match_text, re.IGNORECASE):
+            expire_turn = cur_turn
+            duration = "until_phase_end"
+            active_phase = self.phase
         elif re.search(r"下次的自己回合|下一次的自己回合|next of your turns|your next turn", full_match_text, re.IGNORECASE):
             # If triggered on own turn N, next own turn is N+2; if triggered on opponent turn N, next own turn is N+1.
             expire_turn = cur_turn + (2 if item.controller == self.turn_player else 1)
@@ -2040,7 +2080,10 @@ class DuelState:
         elif re.search(r"直到下个?回合|下个回合|下回合|next turn", full_match_text, re.IGNORECASE):
             expire_turn = cur_turn + 1
             duration = "until_next_turn_end"
-        elif re.search(r"不受.*影响|不会成为.*对象|不会被.*破坏", full_match_text) and not re.search(r"这个回合|直到", full_match_text):
+        elif (
+            re.search(r"(?:这个效果特殊召唤|作为.*?素材).*?(?:不受.*影响|不会成为.*对象|不会被.*破坏)", full_match_text)
+            and not re.search(r"这个回合|直到", full_match_text)
+        ):
             expire_turn = cur_turn + 4
             duration = "lingering_protection"
         else:
@@ -2048,7 +2091,7 @@ class DuelState:
             duration = "until_turn_end"
 
         by = "me" if item.controller == 0 else "opponent"
-        rec = {
+        rec: dict[str, Any] = {
             "turn": cur_turn,
             "expire_turn": expire_turn,
             "duration": duration,
@@ -2058,6 +2101,8 @@ class DuelState:
             "source_loc": format_location(item.location, item.sequence),
             "clause": summary_clause,
         }
+        if active_phase is not None:
+            rec["active_phase"] = active_phase
         if item.desc:
             rec["effect_desc"] = item.desc
         for existing in self.lingering_records:

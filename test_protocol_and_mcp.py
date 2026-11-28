@@ -289,7 +289,29 @@ def test_all_prompts_and_validators():
     bridge = next(r for r in res_t10 if r["name"] == "拯救的桥梁")
     assert bridge["duration"] == "once_per_duel" and "在决斗中各能适用1次" in bridge["clause"]
 
-    # h) Sweep bundled DB across all 7 lingering/OPD/restriction categories (0 misses)
+    # h) Miscellaneousaurus (38572779): Hand ① -> until_phase_end (expires on BattleStart); Grave ② -> until_turn_end (persists in BattleStart)
+    cli3.state.lingering_records.clear()
+    cli3.state.phase = 0x04  # Main1
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 38572779, "chain_player": 0, "chain_loc": CardLocation.HAND, "chain_seq": 0, "desc": 0,
+        "gps": GPS(controller=0, location=CardLocation.HAND, sequence=0, position=0),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+    assert cli3.state.lingering_records[0]["duration"] == "until_phase_end"
+    assert "结束阶段破坏" not in cli3.state.lingering_records[0]["clause"]
+
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 38572779, "chain_player": 0, "chain_loc": CardLocation.GRAVE, "chain_seq": 0, "desc": 0,
+        "gps": GPS(controller=0, location=CardLocation.GRAVE, sequence=0, position=0),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+    cli3.state.handle_game_message(GameMessage.NEW_PHASE, {"phase": 0x08})  # BattleStart
+    assert len(cli3.state.lingering_records) == 1 and cli3.state.lingering_records[0]["duration"] == "until_turn_end"
+    assert "结束阶段破坏" in cli3.state.lingering_records[0]["clause"]
+
+    # i) Sweep bundled DB across all lingering/OPD/restriction categories (0 misses)
     import re as _re
     for _pat in (
         r"这次决斗中|发动的决斗中",
@@ -303,7 +325,16 @@ def test_all_prompts_and_validators():
         for _card in db.cards.values():
             if _card.desc and _rx.search(_card.desc):
                 cli3.state.lingering_records.clear()
-                _loc = CardLocation.HAND if "手卡" in _card.desc else CardLocation.MONSTER_ZONE
+                if "把这张卡从手卡" in _card.desc or "把手卡的这张卡" in _card.desc or "手卡发动" in _card.desc:
+                    _loc = CardLocation.HAND
+                elif "把墓地的这张卡" in _card.desc or "这张卡在墓地存在" in _card.desc or "从自己墓地把这张卡" in _card.desc or "墓地的这张卡" in _card.desc:
+                    _loc = CardLocation.GRAVE
+                elif "从场上离开的场合" in _card.desc:
+                    _loc = CardLocation.GRAVE
+                elif _card.type & 0x6:
+                    _loc = CardLocation.SPELL_ZONE
+                else:
+                    _loc = CardLocation.MONSTER_ZONE
                 cli3.state._record_lingering_from_chain(
                     ChainItem(chain_index=1, controller=0, location=_loc, sequence=0, code=_card.id, name=_card.name, desc="")
                 )
