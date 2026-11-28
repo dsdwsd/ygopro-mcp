@@ -311,7 +311,106 @@ def test_all_prompts_and_validators():
     assert len(cli3.state.lingering_records) == 1 and cli3.state.lingering_records[0]["duration"] == "until_turn_end"
     assert "结束阶段破坏" in cli3.state.lingering_records[0]["clause"]
 
-    # i) Sweep bundled DB across all lingering/OPD/restriction categories (0 misses)
+    # i) Temporary banish & End-Phase return tracking:
+    #    S:P Little Knight (targets 2 monsters), Cosmic Blazar Dragon (cost banish even if negated),
+    #    Shooting Quasar / Stardust Sifr / Majestic Star (40939228), W:P, Knight's Shield (40155014),
+    #    and Sea Stealth Attack (19089195, non-targeting cost banish of a WATER monster)
+    cli4 = YgoProClient(db)
+    cli4.state.connected = True
+    cli4.state.stage = "dueling"
+    cli4.state.turn = 2
+    sp = DuelCard(controller=1, location=CardLocation.MONSTER_ZONE, sequence=1, position=0x1, code=29301450)
+    moye = DuelCard(controller=0, location=CardLocation.MONSTER_ZONE, sequence=0, position=0x1, code=20001443)
+    blazar = DuelCard(controller=0, location=CardLocation.MONSTER_ZONE, sequence=2, position=0x1, code=21123811)
+    levi = DuelCard(controller=0, location=CardLocation.MONSTER_ZONE, sequence=3, position=0x1, code=23931679)
+    cli4.state.cards = [sp, moye, blazar, levi]
+
+    # 1. S:P targets opponent S:P and me Moye -> solved -> moved to Removed -> later returns
+    cli4.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 29301450, "chain_player": 1, "chain_loc": CardLocation.MONSTER_ZONE, "chain_seq": 1, "desc": 0,
+        "gps": GPS(1, CardLocation.MONSTER_ZONE, 1, 0x1),
+    })
+    cli4.state.handle_game_message(GameMessage.BECOME_TARGET, {
+        "targets": [GPS(1, CardLocation.MONSTER_ZONE, 1, 0x1), GPS(0, CardLocation.MONSTER_ZONE, 0, 0x1)],
+    })
+    cli4.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli4.state.handle_game_message(GameMessage.CHAIN_END, {})
+
+    # 2. Cosmic Blazar Dragon pays cost (MOVE MonsterZone -> Removed), then gets CHAIN_NEGATED!
+    cli4.state.handle_game_message(GameMessage.MOVE, {
+        "code": 21123811,
+        "from_gps": GPS(0, CardLocation.MONSTER_ZONE, 2, 0x1),
+        "to_gps": GPS(0, CardLocation.REMOVED, 0, 0x1),
+    })
+    cli4.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 21123811, "chain_player": 0, "chain_loc": CardLocation.MONSTER_ZONE, "chain_seq": 2, "desc": 0,
+        "gps": GPS(0, CardLocation.MONSTER_ZONE, 2, 0x1),
+    })
+    cli4.state.handle_game_message(GameMessage.CHAIN_NEGATED, {"chain_index": 1})
+    cli4.state.handle_game_message(GameMessage.CHAIN_END, {})
+
+    # 3. Sea Stealth Attack (19089195) pays non-targeting cost by banishing Leviathan (23931679)
+    cli4.state.handle_game_message(GameMessage.MOVE, {
+        "code": 23931679,
+        "from_gps": GPS(0, CardLocation.MONSTER_ZONE, 3, 0x1),
+        "to_gps": GPS(0, CardLocation.REMOVED, 1, 0x1),
+    })
+    cli4.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 19089195, "chain_player": 0, "chain_loc": CardLocation.SPELL_ZONE, "chain_seq": 0, "desc": 0,
+        "gps": GPS(0, CardLocation.SPELL_ZONE, 0, 0x1),
+    })
+    cli4.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli4.state.handle_game_message(GameMessage.CHAIN_END, {})
+
+    # 4. Shooting Majestic Star (40939228) & W:P (4993187)
+    for cid in (40939228, 4993187):
+        cli4.state.handle_game_message(GameMessage.CHAINING, {
+            "code": cid, "chain_player": 1, "chain_loc": CardLocation.MONSTER_ZONE, "chain_seq": 4, "desc": 0,
+            "gps": GPS(1, CardLocation.MONSTER_ZONE, 4, 0x1),
+        })
+        cli4.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+        cli4.state.handle_game_message(GameMessage.CHAIN_END, {})
+
+    res4 = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]
+    by_name4 = {r["name"]: r for r in res4}
+    assert "S：P小夜骑士" in by_name4 and len(by_name4["S：P小夜骑士"]["targets"]) == 2
+    assert "宇宙耀变龙" in by_name4 and by_name4["宇宙耀变龙"].get("cost_temp_banish_despite_negate") is True
+    assert "潜海奇袭" in by_name4 and any("海龙神-利维坦" in t for t in by_name4["潜海奇袭"]["targets"])
+    assert "流天救世星龙" in by_name4 and "W：P变幻舞夜" in by_name4
+
+    # When Blazar returns from Removed -> MonsterZone, its temp-banish marker clears automatically
+    cli4.state.handle_game_message(GameMessage.MOVE, {
+        "code": 21123811,
+        "from_gps": GPS(0, CardLocation.REMOVED, 0, 0x1),
+        "to_gps": GPS(0, CardLocation.MONSTER_ZONE, 2, 0x1),
+    })
+    res4_after = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]
+    assert all(r["name"] != "宇宙耀变龙" for r in res4_after)
+
+    # j) Delayed End-Phase triggers upon entering Grave/Removed (e.g. 太古的白石 71039903, 异次元侦察机 3773196)
+    cli4.state.handle_game_message(GameMessage.MOVE, {
+        "code": 71039903,
+        "from_gps": GPS(0, CardLocation.HAND, 0, 0x2),
+        "to_gps": GPS(0, CardLocation.GRAVE, 0, 0x1),
+    })
+    cli4.state.handle_game_message(GameMessage.MOVE, {
+        "code": 3773196,
+        "from_gps": GPS(1, CardLocation.MONSTER_ZONE, 0, 0x1),
+        "to_gps": GPS(1, CardLocation.REMOVED, 0, 0x1),
+    })
+    res4_delayed = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]
+    assert any(r["name"] == "太古的白石" and r.get("trigger_on_move") for r in res4_delayed)
+    assert any(r["name"] == "异次元的侦察机" and r.get("trigger_on_move") for r in res4_delayed)
+    # If 太古的白石 is banished from Grave before End Phase, its pending grave-trigger clears
+    cli4.state.handle_game_message(GameMessage.MOVE, {
+        "code": 71039903,
+        "from_gps": GPS(0, CardLocation.GRAVE, 0, 0x1),
+        "to_gps": GPS(0, CardLocation.REMOVED, 2, 0x1),
+    })
+    res4_after_dd = cli4.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]
+    assert all(r["name"] != "太古的白石" for r in res4_after_dd)
+
+    # k) Sweep bundled DB across all lingering/OPD/restriction categories (0 misses)
     import re as _re
     for _pat in (
         r"这次决斗中|发动的决斗中",

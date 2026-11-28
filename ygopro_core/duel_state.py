@@ -130,6 +130,9 @@ class ChainItem:
     name: str
     desc: str
     status: str = "active"  # active, solving, solved, negated, disabled
+    targets: list[str] = field(default_factory=list)
+    target_codes: list[int] = field(default_factory=list)
+    cost_banished: list[tuple[str, int]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -197,6 +200,7 @@ class DuelState:
         self.player_hints: dict[int, list[str]] = {0: [], 1: []}
         self.global_hints: list[dict[str, Any]] = []
         self.lingering_records: list[dict[str, Any]] = []
+        self._recent_field_banishes: list[tuple[int, int, str, int]] = []
         self.last_hint = ""
         self.select_hint = ""
         self.win_info: Optional[dict[str, Any]] = None
@@ -789,6 +793,50 @@ class DuelState:
                 self._set_card_code(moved, code)
             cname = moved.info.name if (moved and moved.info.name) else (self.db.get_card(code).name if code else "Card")
             who = "me" if self.local_player(p2.controller) == 0 else "opponent"
+            # Track recent field -> Removed moves to pair non-targeting temp-banish costs (e.g. 潜海奇袭, 宇宙耀变龙, W：P变幻舞夜)
+            if (p1.location & CardLocation.MONSTER_ZONE) and p2.location == CardLocation.REMOVED:
+                mcode = moved.code if (moved and moved.code) else code
+                if mcode:
+                    from_who = "me" if c1 == 0 else "opponent"
+                    label = f"{from_who} {cname} (Removed)"
+                    if self.chains and self.chains[-1].status == "active" and self.chains[-1].controller == c1:
+                        if (label, mcode) not in self.chains[-1].cost_banished:
+                            self.chains[-1].cost_banished.append((label, mcode))
+                    else:
+                        self._recent_field_banishes.append((self._event_seq + 1, c1, label, mcode))
+                        if len(self._recent_field_banishes) > 8:
+                            self._recent_field_banishes = self._recent_field_banishes[-8:]
+            # Clear temporary-banish lingering markers once the banished card(s) return to MonsterZone
+            if p1.location == CardLocation.REMOVED and (p2.location & CardLocation.MONSTER_ZONE):
+                ret_code = moved.code if (moved and moved.code) else code
+                if ret_code:
+                    updated_records: list[dict[str, Any]] = []
+                    for rec in self.lingering_records:
+                        rcodes = rec.get("_returning_codes")
+                        if rec.get("is_temp_banish") and isinstance(rcodes, list) and ret_code in rcodes:
+                            rcodes.remove(ret_code)
+                            if not rcodes and rec.get("duration") == "until_turn_end":
+                                continue
+                        updated_records.append(rec)
+                    self.lingering_records = updated_records
+            # Track pending End-Phase grave/banish triggers (e.g. 太古的白石, 烙印融合龙, 异次元侦察机)
+            if p1.location != p2.location:
+                mcode = moved.code if (moved and moved.code) else code
+                if mcode:
+                    if p1.location in (CardLocation.GRAVE, CardLocation.REMOVED):
+                        lp_from = "me" if c1 == 0 else "opponent"
+                        src_label = "Grave" if p1.location == CardLocation.GRAVE else "Removed"
+                        self.lingering_records = [
+                            r for r in self.lingering_records
+                            if not (
+                                r.get("trigger_on_move")
+                                and r.get("by") == lp_from
+                                and r.get("code") == mcode
+                                and r.get("source_loc") == src_label
+                            )
+                        ]
+                    if p2.location in (CardLocation.GRAVE, CardLocation.REMOVED):
+                        self._record_delayed_grave_or_banish_trigger(c2=self.local_player(p2.controller), to_loc=p2.location, code=mcode)
             self.add_event("move", f"{cname}: {format_location(p1.location, p1.sequence)} -> {who} {format_location(p2.location, p2.sequence)} ({format_position(p2.position)})")
             return
 
@@ -840,6 +888,16 @@ class DuelState:
                 name=cname,
                 desc=dtxt,
             )
+            # Attach field->Removed moves that just happened right before CHAINING (paying activation cost)
+            if self._recent_field_banishes:
+                recent = [
+                    (lbl, mc)
+                    for (ev_seq, ctrl, lbl, mc) in self._recent_field_banishes
+                    if ctrl == lp and (self._event_seq - ev_seq) <= 3
+                ]
+                if recent:
+                    item.cost_banished.extend(recent)
+                self._recent_field_banishes.clear()
             self.chains.append(item)
             who = "me" if lp == 0 else "opponent"
             self.add_event("chaining", f"Chain Link {item.chain_index}: {who} {cname}" + (f" ({dtxt})" if dtxt else ""))
@@ -862,14 +920,18 @@ class DuelState:
         if gm == GameMessage.CHAIN_NEGATED:
             idx = parsed["chain_index"] - 1
             if 0 <= idx < len(self.chains):
-                self.chains[idx].status = "negated"
+                item = self.chains[idx]
+                item.status = "negated"
+                self._record_lingering_from_chain(item, cost_only=True)
             self.add_event("chain_negated", f"Chain Link {parsed['chain_index']} negated")
             return
 
         if gm == GameMessage.CHAIN_DISABLED:
             idx = parsed["chain_index"] - 1
             if 0 <= idx < len(self.chains):
-                self.chains[idx].status = "disabled"
+                item = self.chains[idx]
+                item.status = "disabled"
+                self._record_lingering_from_chain(item, cost_only=True)
             self.add_event("chain_disabled", f"Chain Link {parsed['chain_index']} disabled")
             return
 
@@ -1030,9 +1092,19 @@ class DuelState:
 
         if gm == GameMessage.BECOME_TARGET:
             names = []
+            active_chain = self.chains[-1] if self.chains else None
             for g in parsed["targets"]:
-                c = self.gcs_card_get(self.local_player(g.controller), g.location, g.sequence)
-                names.append(c.info.name if c and c.info.name else format_location(g.location, g.sequence))
+                lp = self.local_player(g.controller)
+                c = self.gcs_card_get(lp, g.location, g.sequence)
+                cname = c.info.name if c and c.info.name else format_location(g.location, g.sequence)
+                names.append(cname)
+                if active_chain is not None:
+                    who = "me" if lp == 0 else "opponent"
+                    label = f"{who} {cname} ({format_location(g.location, g.sequence)})"
+                    if label not in active_chain.targets:
+                        active_chain.targets.append(label)
+                    if c and c.code and c.code not in active_chain.target_codes:
+                        active_chain.target_codes.append(c.code)
             self.add_event("become_target", f"Targeted: {', '.join(names)}")
             return
 
@@ -1969,12 +2041,74 @@ class DuelState:
         if len(self.global_hints) > 16:
             self.global_hints = self.global_hints[-16:]
 
-    def _record_lingering_from_chain(self, item: ChainItem) -> None:
+    def _record_delayed_grave_or_banish_trigger(self, c2: int, to_loc: int, code: int) -> None:
+        info = self.db.get_card(code)
+        desc = (info.desc or "").strip()
+        if not desc:
+            return
+        if to_loc == CardLocation.GRAVE:
+            trig_re = re.compile(
+                r"(?:被送去墓地的回合的结束阶段|被破坏(?:并送去墓地)?的回合的结束阶段|sent to the GY.*?this turn.*?End Phase)",
+                re.IGNORECASE,
+            )
+        else:
+            trig_re = re.compile(
+                r"(?:被)?除外(?:了)?的回合的结束阶段|banished.*?this turn.*?End Phase",
+                re.IGNORECASE,
+            )
+        if not trig_re.search(desc):
+            return
+        matched: list[str] = []
+        for para in re.split(r"[\r\n]+", desc):
+            p = para.strip()
+            if p and trig_re.search(p):
+                matched.append(p)
+        if not matched:
+            return
+        clause = "；".join(matched)
+        if len(clause) > 220:
+            clause = clause[:217] + "..."
+        cur_turn = max(1, self.turn)
+        by = "me" if c2 == 0 else "opponent"
+        rec: dict[str, Any] = {
+            "turn": cur_turn,
+            "expire_turn": cur_turn,
+            "duration": "until_turn_end",
+            "by": by,
+            "code": code,
+            "name": info.name,
+            "source_loc": "Grave" if to_loc == CardLocation.GRAVE else "Removed",
+            "trigger_on_move": True,
+            "clause": clause,
+        }
+        for existing in self.lingering_records:
+            if (
+                existing.get("turn") == cur_turn
+                and existing.get("by") == by
+                and existing.get("code") == code
+                and existing.get("trigger_on_move")
+            ):
+                return
+        self.lingering_records.append(rec)
+        if len(self.lingering_records) > 24:
+            self.lingering_records = self.lingering_records[-24:]
+
+    def _record_lingering_from_chain(self, item: ChainItem, cost_only: bool = False) -> None:
         if not item.code:
             return
         info = self.db.get_card(item.code)
         desc = (info.desc or "").strip()
         if not desc:
+            return
+
+        # When negated/disabled, only preserve temporary-banish costs (e.g. 宇宙耀变龙 / W：P变幻舞夜 / 流天救世星龙 / 潜海奇袭)
+        cost_temp_banish_re = re.compile(
+            r"(?:可以)?把.*?直到(?:结束阶段|下个?回合的?(?:准备|结束)阶段|下个?准备阶段).*?除外.*?(?:才能发动|发动)|"
+            r"直到(?:结束阶段|下个?回合的?(?:准备|结束)阶段|下个?准备阶段).*?除外.*?才能发动|"
+            r"banish.*?until the (?:End|Standby) Phase",
+            re.IGNORECASE,
+        )
+        if cost_only and not cost_temp_banish_re.search(desc):
             return
 
         # Extract clauses with delayed, lingering, restriction, once-per-duel, or granted-immunity semantics
@@ -2091,6 +2225,25 @@ class DuelState:
             duration = "until_turn_end"
 
         by = "me" if item.controller == 0 else "opponent"
+        is_temp_banish = bool(re.search(
+            r"直到(?:结束阶段|下个?回合的?(?:准备|结束)阶段|下个?准备阶段).*?除外|这个效果除外的怪兽.*?特殊召唤|下个回合的准备阶段.*?特殊召唤|banish.*until the (?:End|Standby) Phase",
+            full_match_text,
+            re.IGNORECASE,
+        ))
+        returning_codes: list[int] = []
+        display_targets: list[str] = list(item.targets)
+        if is_temp_banish:
+            if item.target_codes:
+                returning_codes = list(item.target_codes)
+            elif item.cost_banished:
+                for lbl, mc in item.cost_banished:
+                    if lbl not in display_targets:
+                        display_targets.append(lbl)
+                    if mc not in returning_codes:
+                        returning_codes.append(mc)
+            elif re.search(r"这张卡.*?直到结束阶段除外|banish this card until the End Phase", full_match_text, re.IGNORECASE):
+                returning_codes = [item.code]
+                display_targets.append(f"{by} {item.name or info.name} (Removed)")
         rec: dict[str, Any] = {
             "turn": cur_turn,
             "expire_turn": expire_turn,
@@ -2101,6 +2254,14 @@ class DuelState:
             "source_loc": format_location(item.location, item.sequence),
             "clause": summary_clause,
         }
+        if display_targets:
+            rec["targets"] = display_targets
+        if is_temp_banish:
+            rec["is_temp_banish"] = True
+        if returning_codes:
+            rec["_returning_codes"] = returning_codes
+        if cost_only:
+            rec["cost_temp_banish_despite_negate"] = True
         if active_phase is not None:
             rec["active_phase"] = active_phase
         if item.desc:
@@ -2152,7 +2313,11 @@ class DuelState:
         if card_applied:
             out["card_applied"] = card_applied
 
-        active_resolved = [r for r in self.lingering_records if r.get("expire_turn", 0) >= max(1, self.turn)]
+        active_resolved = []
+        for r in self.lingering_records:
+            if r.get("expire_turn", 0) >= max(1, self.turn):
+                clean_r = {k: v for k, v in r.items() if not k.startswith("_")}
+                active_resolved.append(clean_r)
         if active_resolved:
             out["resolved_lingering"] = active_resolved
 
