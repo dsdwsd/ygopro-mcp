@@ -492,7 +492,39 @@ def test_all_prompts_and_validators():
     assert any("14558127" in t for t in r5_map["次元障壁"]["targets"])
     assert any("不能特殊召唤" in r["clause"] for r in le5["resolved_lingering"])
 
-    # n) Sweep bundled DB across all lingering/OPD/restriction/skip/delayed categories (0 misses)
+    # n) Deck Devastation / Crush Card / Eradicator / Full Force / Grinning Grave / Virus Dragon
+    #    ("用对方回合计算的3回合内" -> counted_3_turns) & Evilswarm / Wicked Avatar (21208154)
+    cli6 = YgoProClient(db)
+    cli6.state.connected = True
+    cli6.state.stage = "dueling"
+    cli6.state.turn = 2
+    cli6.state.turn_player = 1  # opponent's turn
+    for cid, loc in (
+        (4931121, CardLocation.SPELL_ZONE),   # 影之卡组破坏病毒
+        (35027493, CardLocation.SPELL_ZONE),  # 魔之卡组破坏病毒
+        (54974237, CardLocation.SPELL_ZONE),  # 暗之卡组破坏病毒
+        (57728570, CardLocation.SPELL_ZONE),  # 死之卡组破坏病毒
+        (85555787, CardLocation.SPELL_ZONE),  # 恶之卡组破坏病毒
+        (22804644, CardLocation.MONSTER_ZONE),# 死亡病毒龙
+        (21208154, CardLocation.MONSTER_ZONE),# 邪神 神之化身
+    ):
+        cli6.state.handle_game_message(GameMessage.CHAINING, {
+            "code": cid, "chain_player": 0, "chain_loc": loc, "chain_seq": 0, "desc": 0,
+            "gps": GPS(0, loc, 0, 0x1),
+        })
+        if cid == 54974237:
+            cli6.state.handle_game_message(GameMessage.HINT, {"hint_type": 4, "data": 2})  # declared type hint
+        cli6.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+        cli6.state.handle_game_message(GameMessage.CHAIN_END, {})
+    r6 = {r["code"]: r for r in cli6.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]}
+    for vcode in (4931121, 35027493, 54974237, 57728570, 85555787, 22804644):
+        assert vcode in r6
+    assert r6[4931121]["expire_turn"] == 6 and r6[35027493]["expire_turn"] == 6
+    assert r6[54974237]["expire_turn"] == 6 and r6[22804644]["expire_turn"] == 6
+    assert r6[57728570]["expire_turn"] == 3  # 死毒：直到下个回合的结束时
+    assert r6[21208154]["expire_turn"] == 4  # 邪神 神之化身：用对方回合计算的2回合内 (Turn 2 & Turn 4)
+
+    # o) Sweep bundled DB across all lingering/OPD/restriction/skip/delayed categories (0 misses)
     import re as _re
     for _pat in (
         r"这次决斗中|发动的决斗中",

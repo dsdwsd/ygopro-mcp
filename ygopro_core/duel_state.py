@@ -679,6 +679,7 @@ class DuelState:
                 self.add_event("hint", txt)
                 if txt:
                     self._record_global_hint(txt)
+                    self._attach_hint_to_chain_or_recent(txt)
             elif ht == 6:
                 txt = f"Race hint: {format_race(val)}"
                 self.add_event("hint", txt)
@@ -2174,6 +2175,7 @@ class DuelState:
             r"(这次决斗中|这场决斗中|本次决斗中|各自的决斗中|发动的决斗中|在决斗中.*?(?:只能|各能|1次)|once per Duel|for the rest of this Duel|rest of this Duel|"
             r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个主要阶段|这个阶段中|"
             r"第\d+次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|下次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|"
+            r"用(?:自己|对方)回合计算的\d+(?:个)?回合内|(?:自己|对方)的\d+(?:个)?回合内|"
             r"跳过|skip.*?(?:Phase|turn)|"
             r"结束阶段|准备阶段|主要阶段|战斗阶段|回合结束|下个回合|下回合|下次的自己回合|"
             r"这个回合|发动的回合|不能特殊召唤|不能通常召唤|不能召唤|不能进行|不能把|不能从|不能将|不能用|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
@@ -2263,12 +2265,25 @@ class DuelState:
         active_phase: Optional[int] = None
         nth_match = re.search(r"第(\d+)次的?(自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)", full_match_text)
         skip_n_match = re.search(r"(自己|对方)?(?:的)?(?:抽卡|准备|战斗|结束|主要)?阶段跳过(\d+)次", full_match_text)
+        counted_turns_match = re.search(
+            r"用(自己|对方)回合计算的(\d+)(?:个)?回合内|(自己|对方)的(\d+)(?:个)?回合内",
+            full_match_text,
+        )
         if re.search(r"这次决斗中|这场决斗中|本次决斗中|发动的决斗中|for the rest of this Duel|rest of this Duel", full_match_text, re.IGNORECASE):
             expire_turn = 999999
             duration = "rest_of_duel"
         elif opd_kw.search(full_match_text):
             expire_turn = 999999
             duration = "once_per_duel"
+        elif counted_turns_match:
+            who_cnt = counted_turns_match.group(1) or counted_turns_match.group(3)
+            n_turns = max(1, int(counted_turns_match.group(2) or counted_turns_match.group(4)))
+            target_lp = item.controller if who_cnt == "自己" else (1 - item.controller)
+            if target_lp == self.turn_player:
+                expire_turn = cur_turn + 2 * (n_turns - 1)
+            else:
+                expire_turn = cur_turn + 2 * n_turns - 1
+            duration = f"counted_{n_turns}_turns"
         elif skip_n_match:
             n_skip = max(1, int(skip_n_match.group(2)))
             expire_turn = cur_turn + 2 * n_skip
