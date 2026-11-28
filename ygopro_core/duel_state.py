@@ -213,6 +213,9 @@ class DuelState:
             "me_spells": 0,
             "opp_spells": 0,
         }
+        self.reconcile_trace: list[dict[str, Any]] = []
+        self._seen_duel_codes: set[int] = set()
+        self.last_reconcile_report: Optional[dict[str, Any]] = None
         self.last_hint = ""
         self.select_hint = ""
         self.win_info: Optional[dict[str, Any]] = None
@@ -653,6 +656,7 @@ class DuelState:
             })
             self.pending_prompt = None
             self.add_event("win", f"Result: {outcome} ({reason_text})", self.win_info)
+            self.run_reconcile_audit()
             return
 
         if gm == GameMessage.AI_NAME:
@@ -863,6 +867,16 @@ class DuelState:
                         ]
                     if p2.location in (CardLocation.GRAVE, CardLocation.REMOVED):
                         self._record_delayed_grave_or_banish_trigger(c2=self.local_player(p2.controller), to_loc=p2.location, code=mcode)
+                if mcode:
+                    self._seen_duel_codes.add(mcode)
+                    if p2.location in (CardLocation.GRAVE, CardLocation.REMOVED):
+                        self.reconcile_trace.append({
+                            "turn": self.turn,
+                            "op": "move_gy" if p2.location == CardLocation.GRAVE else "move_removed",
+                            "player": self.local_player(p2.controller),
+                            "loc": p2.location,
+                            "code": mcode,
+                        })
             self.add_event("move", f"{cname}: {format_location(p1.location, p1.sequence)} -> {who} {format_location(p2.location, p2.sequence)} ({format_position(p2.position)})")
             return
 
@@ -916,6 +930,8 @@ class DuelState:
             cname = cinfo.name if code else "Card"
             dtxt = self.db.format_desc(parsed["desc"])
             if lp in (0, 1):
+                if code:
+                    self._seen_duel_codes.add(code)
                 if cname and cname not in self.used_this_turn[lp]:
                     self.used_this_turn[lp].append(cname)
                 if code:
@@ -958,7 +974,23 @@ class DuelState:
             if 0 <= idx < len(self.chains):
                 item = self.chains[idx]
                 item.status = "solved"
+                before_len = len(self.lingering_records)
+                before_last = self.lingering_records[-1] if self.lingering_records else None
                 self._record_lingering_from_chain(item)
+                after_last = self.lingering_records[-1] if self.lingering_records else None
+                captured = (len(self.lingering_records) > before_len) or (after_last is not None and after_last is not before_last) or any(
+                    r.get("code") == item.code and r.get("turn") == max(1, self.turn) for r in self.lingering_records
+                )
+                if item.code:
+                    self._seen_duel_codes.add(item.code)
+                    self.reconcile_trace.append({
+                        "turn": max(1, self.turn),
+                        "op": "chain_solved",
+                        "player": item.controller,
+                        "loc": item.location,
+                        "code": item.code,
+                        "captured": captured,
+                    })
             return
 
         if gm == GameMessage.CHAIN_NEGATED:
@@ -2486,6 +2518,136 @@ class DuelState:
             out["global_hints"] = list(self.global_hints)
         return out
 
+    def run_reconcile_audit(self, extra_card_ids: Optional[list[int]] = None) -> dict[str, Any]:
+        """Reconcile full duel trace & seen/deck cards against latest-only lingering_effects state."""
+        anomalies: list[dict[str, Any]] = []
+        checked_codes: set[int] = set()
+
+        # Independent broad semantic matcher for cards that MUST leave an off-field / cross-phase / OPD / restriction trace
+        audit_must_track_rx = re.compile(
+            r"(这次决斗中|这场决斗中|本次决斗中|各自的决斗中|发动的决斗中|(?:在|各自的)决斗中.*?(?:只能|各能|1次)|once per Duel|"
+            r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个阶段中|"
+            r"第\d+次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|"
+            r"下次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|"
+            r"用(?:自己|对方)回合计算的第?\d+(?:个)?回合|(?:自己|对方)的\d+(?:个)?回合内|"
+            r"直到下个?回合|直到结束阶段|跳过|skip.*?(?:Phase|turn)|"
+            r"这个回合，自己(?:不是|不能|以外)|发动的回合，自己(?:不是|不能|以外)|"
+            r"被送去墓地的回合的结束阶段|被破坏(?:并送去墓地)?的回合的结束阶段|除外的回合的结束阶段|被除外的回合的结束阶段|"
+            r"以发动的回合为第1回合来计算的第\d+回合)",
+            re.IGNORECASE,
+        )
+
+        # 1) Audit cards actually activated during the duel (chain_solved)
+        for tr in self.reconcile_trace:
+            if tr.get("op") != "chain_solved":
+                continue
+            code = int(tr.get("code") or 0)
+            if not code:
+                continue
+            checked_codes.add(code)
+            info = self.db.get_card(code)
+            desc = (info.desc or "").strip()
+            if not desc or not audit_must_track_rx.search(desc):
+                continue
+            if tr.get("captured"):
+                continue
+            # Check if restriction only applied when activated from Hand (e.g. 圣王/灵王) while actually activated on Field
+            loc = int(tr.get("loc") or 0)
+            if loc != CardLocation.HAND and re.search(r"从手卡发动的场合|activated.*from your hand", desc, re.IGNORECASE):
+                non_hand = [
+                    p.strip() for p in re.split(r"[\r\n]+", desc)
+                    if p.strip() and audit_must_track_rx.search(p)
+                    and not re.search(r"从手卡发动的场合|activated.*from your hand", p, re.IGNORECASE)
+                ]
+                if not non_hand:
+                    continue
+            # Re-check whether location-matched clauses genuinely lack a temporal/lingering clause for this zone
+            probe_state = DuelState(self.db)
+            probe_state.turn = max(1, int(tr.get("turn") or 1))
+            probe_state.turn_player = self.turn_player
+            probe_state.phase = self.phase
+            probe_state._record_lingering_from_chain(
+                ChainItem(1, int(tr.get("player") or 0), loc, 0, code, info.name, "")
+            )
+            if not probe_state.lingering_records:
+                anomalies.append({
+                    "kind": "missed_activated_lingering",
+                    "code": code,
+                    "name": info.name,
+                    "turn": tr.get("turn"),
+                    "loc": format_location(loc, 0),
+                    "reason": "Activated during duel and matched independent temporal/lingering audit regex, but not captured in lingering_records.",
+                    "desc": desc[:260],
+                })
+
+        # 2) Audit all seen cards + deck cards from replay across realistic activation zones
+        candidate_ids: set[int] = set(self._seen_duel_codes)
+        for c in self.cards:
+            if c.code > 0:
+                candidate_ids.add(c.code)
+        for cid in self.opponent_seen_cards:
+            if cid > 0:
+                candidate_ids.add(cid)
+        if extra_card_ids:
+            for cid in extra_card_ids:
+                if cid and cid > 0:
+                    candidate_ids.add(int(cid))
+
+        for code in sorted(candidate_ids):
+            checked_codes.add(code)
+            info = self.db.get_card(code)
+            desc = (info.desc or "").strip()
+            if not desc or not audit_must_track_rx.search(desc):
+                continue
+            if "把这张卡从手卡" in desc or "把手卡的这张卡" in desc or "手卡发动" in desc:
+                sim_loc = CardLocation.HAND
+            elif "把墓地的这张卡" in desc or "这张卡在墓地存在" in desc or "从自己墓地把这张卡" in desc or "墓地的这张卡" in desc or "从场上离开的场合" in desc:
+                sim_loc = CardLocation.GRAVE
+            elif info.type & 0x6:
+                sim_loc = CardLocation.SPELL_ZONE
+            else:
+                sim_loc = CardLocation.MONSTER_ZONE
+            probe = DuelState(self.db)
+            probe.turn = max(1, self.turn)
+            probe.turn_player = self.turn_player
+            probe.phase = self.phase
+            probe._record_lingering_from_chain(ChainItem(1, 0, sim_loc, 0, code, info.name, ""))
+            # Also check delayed move trigger if Grave/Removed
+            if not probe.lingering_records and sim_loc in (CardLocation.GRAVE, CardLocation.REMOVED):
+                probe._record_delayed_grave_or_banish_trigger(0, sim_loc, code)
+            if not probe.lingering_records:
+                if not any(a["code"] == code for a in anomalies):
+                    anomalies.append({
+                        "kind": "missed_deck_card_lingering",
+                        "code": code,
+                        "name": info.name,
+                        "loc": format_location(sim_loc, 0),
+                        "reason": "Seen/deck card matched independent temporal/lingering audit regex, but DuelState did not capture it.",
+                        "desc": desc[:260],
+                    })
+
+        # 3) Check for stale/expired records that failed cleanup
+        cur_t = max(1, self.turn)
+        for rec in self.lingering_records:
+            exp = rec.get("expire_turn", 0)
+            if exp < cur_t:
+                anomalies.append({
+                    "kind": "stale_lingering_record",
+                    "code": rec.get("code"),
+                    "name": rec.get("name"),
+                    "reason": f"Expired record (expire_turn={exp} < current turn={cur_t}) was not pruned.",
+                })
+
+        report = {
+            "ok": len(anomalies) == 0,
+            "checked_cards": len(checked_codes),
+            "trace_events": len(self.reconcile_trace),
+            "anomaly_count": len(anomalies),
+            "anomalies": anomalies[:20],
+        }
+        self.last_reconcile_report = report
+        return report
+
     def snapshot(self, since_event_id: int = 0, include_desc: bool = False, compact: bool = False) -> dict[str, Any]:
         def _zone_cards(ctrl: int, loc: int, hide_secret: bool = False, use_compact: bool = False) -> list[dict[str, Any]]:
             lst = [c for c in self.cards if c.controller == ctrl and c.location == loc]
@@ -2596,4 +2758,6 @@ class DuelState:
         }
         if compact:
             snap["compact"] = True
+        if self.last_reconcile_report is not None and (self.win_info is not None or self.stage in ("ended", "side_decking")):
+            snap["reconcile_report"] = self.last_reconcile_report
         return snap

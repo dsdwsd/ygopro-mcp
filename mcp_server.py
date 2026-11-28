@@ -233,6 +233,7 @@ class YgoMcpServer:
                         "auto_pass_chain": {"type": "boolean"},
                         "auto_forced_chain": {"type": "boolean"},
                         "auto_save_replay": {"type": "boolean"},
+                        "auto_reconcile": {"type": "boolean", "description": "Default true: run end-of-duel reconciliation audit against lingering/off-field state and emit anomalies if any."},
                         "compact_state": {"type": "boolean", "description": "If true, omit redundant controller/location/position metadata on grave/removed/extra cards and trim chat log across all snapshots."},
                     },
                 },
@@ -444,6 +445,7 @@ class YgoMcpServer:
                 auto_pass_chain=args.get("auto_pass_chain"),
                 auto_forced_chain=args.get("auto_forced_chain"),
                 auto_save_replay=args.get("auto_save_replay"),
+                auto_reconcile=args.get("auto_reconcile"),
                 compact_state=args.get("compact_state"),
             )
 

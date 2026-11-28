@@ -536,6 +536,16 @@ def test_all_prompts_and_validators():
     assert r6b[95308449]["expire_turn"] == 21 and r6b[95308449]["duration"] == "until_total_turn_20"
     assert r6b[49587034]["expire_turn"] == 8 and r6b[49587034]["duration"] == "counted_4_turns"
 
+    # End-of-duel auto reconciliation audit (WIN -> reconcile_report.ok == True; stale record -> ok == False)
+    cli6.state.handle_game_message(GameMessage.WIN, {"player": 0, "reason": 0})
+    win_snap = cli6.get_state(since_event_id=0, compact=True)
+    assert win_snap["reconcile_report"]["ok"] is True
+    assert win_snap["reconcile_report"]["checked_cards"] >= 2
+    # Simulate an unpruned stale record and ensure reconcile catches it
+    cli6.state.lingering_records.append({"turn": 1, "expire_turn": 1, "code": 999999, "name": "StaleTest"})
+    bad_rep = cli6.state.run_reconcile_audit()
+    assert bad_rep["ok"] is False and any(a["kind"] == "stale_lingering_record" for a in bad_rep["anomalies"])
+
     # o) Sweep bundled DB across all lingering/OPD/restriction/skip/delayed categories (0 misses)
     import re as _re
     for _pat in (

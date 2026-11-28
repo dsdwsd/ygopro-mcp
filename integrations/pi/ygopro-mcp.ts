@@ -406,9 +406,40 @@ function summarizePrunedSnapshot(text: string, toolName?: unknown): string {
 	}
 }
 
+interface DuelTurnRecord {
+	turn: number;
+	phase: string;
+	lp: string;
+	lingering?: unknown;
+}
+
+interface DuelJournal {
+	gameNumber: number;
+	usedLatestOnlyMode: boolean;
+	reconciled: boolean;
+	seenEventIds: Set<number>;
+	timeline: Array<{ id: number; turn: number; kind: string; summary: string }>;
+	turnSnapshots: Map<number, DuelTurnRecord>;
+}
+
+const NOISE_EVENT_KINDS = new Set(["waiting", "prompt", "shuffle_hand", "shuffle_deck", "confirm_decktop"]);
+
+function createDuelJournal(gameNumber: number, pruneOn: boolean): DuelJournal {
+	return {
+		gameNumber,
+		usedLatestOnlyMode: pruneOn,
+		reconciled: false,
+		seenEventIds: new Set<number>(),
+		timeline: [],
+		turnSnapshots: new Map<number, DuelTurnRecord>(),
+	};
+}
+
 export default function ygoproMcpExtension(pi: ExtensionAPI) {
 	const mcp = new YgoMcpStdioClient();
 	let pruneOldSnapshots = process.env.YGO_KEEP_ALL_SNAPSHOTS !== "1";
+	let autoReconcile = process.env.YGO_AUTO_RECONCILE !== "0";
+	let duelJournal: DuelJournal | null = null;
 
 	pi.on("session_shutdown", () => {
 		mcp.stop();
@@ -418,6 +449,9 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 	pi.on("context", (event) => {
 		if (!pruneOldSnapshots) {
 			return;
+		}
+		if (duelJournal) {
+			duelJournal.usedLatestOnlyMode = true;
 		}
 		const messages = event.messages as Array<Record<string, unknown>>;
 		let lastSnapshotIdx = -1;
@@ -452,16 +486,18 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("ygopro", {
-		description: "Manage ygopro-mcp service & snapshot memory mode (status | restart | stop | memory latest|full | prune on|off)",
+		description: "Manage ygopro-mcp service, snapshot memory & auto-reconcile (status | restart | stop | memory latest|full | prune on|off | reconcile on|off)",
 		handler: async (args, ctx) => {
 			const sub = (args || "status").trim().toLowerCase();
 			if (sub === "stop") {
 				mcp.stop();
+				duelJournal = null;
 				ctx.ui.notify("ygopro-mcp stopped and disconnected.", "info");
 				return;
 			}
 			if (sub === "restart") {
 				mcp.stop();
+				duelJournal = null;
 				await mcp.ensureStarted();
 				ctx.ui.notify(`ygopro-mcp restarted (dataDir: ${mcp.activeDataDir})`, "info");
 				return;
@@ -473,13 +509,25 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 			}
 			if (sub === "memory latest" || sub === "prune on" || sub === "latest") {
 				pruneOldSnapshots = true;
+				if (duelJournal) duelJournal.usedLatestOnlyMode = true;
 				ctx.ui.notify("ygopro-mcp switched to LATEST snapshot mode (default; prunes older snapshots).", "info");
+				return;
+			}
+			if (sub === "reconcile on") {
+				autoReconcile = true;
+				ctx.ui.notify("ygopro-mcp auto-reconcile enabled.", "info");
+				return;
+			}
+			if (sub === "reconcile off") {
+				autoReconcile = false;
+				ctx.ui.notify("ygopro-mcp auto-reconcile disabled.", "info");
 				return;
 			}
 			const running = mcp.isRunning();
 			const memMode = pruneOldSnapshots ? "latest-only (default)" : "full-history";
+			const recMode = autoReconcile ? "on (default)" : "off";
 			ctx.ui.notify(
-				`ygopro-mcp status: ${running ? "running (stdio connected)" : "idle (auto-starts on first call)"} | memory: ${memMode} | dataDir: ${resolveDataDir()}`,
+				`ygopro-mcp status: ${running ? "running (stdio connected)" : "idle (auto-starts on first call)"} | memory: ${memMode} | reconcile: ${recMode} | dataDir: ${resolveDataDir()}`,
 				"info",
 			);
 		},
@@ -495,6 +543,7 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 		promptGuidelines: [
 			"Use ygopro_mcp when asked to play Yu-Gi-Oh! (YGOPro/YGOPro2), search cards, check banlists, parse/save .yrp replays, or import meta decks from ygoprodeck.",
 			"Pass action_json for ygo_act and actions_json for ygo_act_batch to minimize round-trip latency.",
+			"When a duel ends under latest-only mode and returns [AUTO-RECONCILE CHECK], compare the full duel timeline against lingering_effects; if any discrepancy is found or reconcile_report.ok is false, fix D:/ygopro-mcp/ygopro_core/duel_state.py, add regression tests, verify, and push.",
 		],
 		parameters: Type.Object({
 			tool: StringEnum(YGO_TOOLS, {
@@ -560,6 +609,7 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 			auto_pass_chain: Type.Optional(Type.Boolean()),
 			auto_forced_chain: Type.Optional(Type.Boolean()),
 			auto_save_replay: Type.Optional(Type.Boolean()),
+			auto_reconcile: Type.Optional(Type.Boolean({ description: "Default true: auto-reconcile full duel history on duel end when latest-only mode was used." })),
 		}),
 		prepareArguments(rawArgs) {
 			if (!rawArgs || typeof rawArgs !== "object") return rawArgs;
@@ -688,6 +738,16 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 			const userTimeoutSec = Number(mcpArgs.timeout_sec ?? mcpArgs.step_timeout_sec ?? 30);
 			const rpcTimeoutMs = Math.max(15000, Math.min((userTimeoutSec + 15) * 1000, 130000));
 
+			if (toolName === "ygo_configure") {
+				if (typeof mcpArgs.auto_reconcile === "boolean") {
+					autoReconcile = mcpArgs.auto_reconcile;
+				}
+			}
+
+			if (toolName === "ygo_connect" || toolName === "ygo_disconnect") {
+				duelJournal = null;
+			}
+
 			const { text, isError } = await mcp.callTool(toolName, mcpArgs, rpcTimeoutMs, signal);
 			if (isError) {
 				throw new Error(text);
@@ -698,7 +758,87 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 				try {
 					const parsed = JSON.parse(text) as Record<string, unknown>;
 					parsed.keep_all_snapshots = !pruneOldSnapshots;
+					parsed.auto_reconcile = autoReconcile;
 					outText = JSON.stringify(parsed);
+				} catch {
+					// keep raw text
+				}
+			} else if (YGO_SNAPSHOT_TOOLS.has(toolName)) {
+				try {
+					const snap = JSON.parse(text) as {
+						stage?: string;
+						duel?: {
+							match_score?: { game_number?: number };
+							turn?: number;
+							phase?: string;
+							lp?: { me?: number; opponent?: number };
+							win_info?: { outcome?: string; reason?: string } | null;
+							lingering_effects?: unknown;
+						};
+						events?: Array<{ id?: number; kind?: string; summary?: string }>;
+						reconcile_report?: { ok?: boolean; checked_cards?: number; anomaly_count?: number; anomalies?: unknown[] };
+					};
+					const gnum = Number(snap.duel?.match_score?.game_number ?? 0);
+					if (!duelJournal || (gnum > 0 && duelJournal.gameNumber !== gnum)) {
+						duelJournal = createDuelJournal(gnum, pruneOldSnapshots);
+					}
+					if (pruneOldSnapshots) {
+						duelJournal.usedLatestOnlyMode = true;
+					}
+					const turn = Number(snap.duel?.turn ?? 0);
+					if (Array.isArray(snap.events)) {
+						for (const ev of snap.events) {
+							const eid = Number(ev.id ?? 0);
+							if (eid > 0 && duelJournal.seenEventIds.has(eid)) continue;
+							if (eid > 0) duelJournal.seenEventIds.add(eid);
+							const kind = String(ev.kind ?? "");
+							if (NOISE_EVENT_KINDS.has(kind)) continue;
+							duelJournal.timeline.push({
+								id: eid,
+								turn,
+								kind,
+								summary: String(ev.summary ?? ""),
+							});
+						}
+					}
+					if (turn > 0) {
+						duelJournal.turnSnapshots.set(turn, {
+							turn,
+							phase: String(snap.duel?.phase ?? ""),
+							lp: `${snap.duel?.lp?.me ?? "?"}/${snap.duel?.lp?.opponent ?? "?"}`,
+							lingering: snap.duel?.lingering_effects ?? {},
+						});
+					}
+
+					const isDuelDone = Boolean(snap.duel?.win_info) || snap.stage === "ended";
+					if (isDuelDone && autoReconcile && duelJournal.usedLatestOnlyMode && !duelJournal.reconciled) {
+						duelJournal.reconciled = true;
+						const mergedTurns = Array.from(duelJournal.turnSnapshots.values()).sort((a, b) => a.turn - b.turn);
+						const mergedTimeline = duelJournal.timeline.slice(-160);
+						const auditReport = snap.reconcile_report;
+						const statusLine = auditReport
+							? `server_audit_ok=${Boolean(auditReport.ok)}, checked_cards=${auditReport.checked_cards ?? 0}, anomalies=${auditReport.anomaly_count ?? 0}`
+							: "server_audit=unavailable";
+						const actionPrompt =
+							auditReport && auditReport.ok === false
+								? "Discrepancies found (reconcile_report.ok=false)! Fix D:/ygopro-mcp/ygopro_core/duel_state.py (or extension), add regression tests to test_protocol_and_mcp.py, run tests, and push."
+								: "Compare the full duel timeline and per-turn lingering_effects above against latest-only mode; if consistent, confirm briefly; if any discrepancy is found, fix the code, add tests, and push.";
+
+						const reconcileBlock = [
+							"",
+							`[AUTO-RECONCILE CHECK (Latest-Only Mode Used) | ${statusLine}]`,
+							JSON.stringify({
+								full_duel_timeline: mergedTimeline,
+								per_turn_lingering_snapshots: mergedTurns,
+								server_reconcile_report: auditReport ?? null,
+							}),
+							actionPrompt,
+						].join("\n");
+						outText = `${outText}\n${reconcileBlock}`;
+						if (outText.length > MAX_OUTPUT_CHARS) {
+							outText = outText.slice(0, MAX_OUTPUT_CHARS) + "\n...[truncated]";
+						}
+					}
 				} catch {
 					// keep raw text
 				}

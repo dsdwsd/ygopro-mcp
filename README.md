@@ -91,9 +91,11 @@
 
 > Set `YGO_DATA_DIR` in `env` if you want to point to an external YGOPro / YGOPro2 installation directory instead of the bundled `./data` folder. Set `YGO_COMPACT_STATE=1` (or call `ygo_configure({"compact_state": true})`) to strip redundant zone metadata from graveyard/removed/extra cards and trim chat history; `ygo_wait_for_prompt` also auto-tracks the latest event cursor when `since_event_id` is omitted.
 
-### 2. Pi Agent Integration (Sliding-Window Snapshot Pruning)
+### 2. Pi Agent Integration (Sliding-Window Snapshot Pruning & Auto-Reconcile)
 
 Copy `integrations/pi/ygopro-mcp.ts` into your Pi extensions folder (`~/.pi/agent/extensions/`). By default it prunes older `ygopro_mcp` duel snapshots before each LLM request via Pi's `context` hook—keeping **only the latest full snapshot** and collapsing stale turns into 1-line summaries (while `duel.lingering_effects` preserves all off-field/delayed/OPD effects & turn counters). You can switch back to **full snapshot history** anytime via `/ygopro memory full` (or `/ygopro prune off`, `YGO_KEEP_ALL_SNAPSHOTS=1`, or `ygo_configure({"keep_all_snapshots": true})`) and restore latest-only mode with `/ygopro memory latest`.
+
+**Auto-Reconcile (enabled by default)**: When a duel ends after using latest-only mode, the tool retains the full per-turn timeline in memory, runs an end-of-duel audit (`reconcile_report`) against both players' cards & trace events, and attaches `[AUTO-RECONCILE CHECK]` so the agent can immediately spot any missed/stale lingering effect and patch the code + tests. Toggle with `/ygopro reconcile on|off` or `ygo_configure({"auto_reconcile": false})`.
 
 ### 2. Persistent HTTP Bridge & CLI Mode (Optional)
 

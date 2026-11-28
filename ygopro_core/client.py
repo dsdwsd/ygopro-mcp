@@ -50,6 +50,7 @@ class YgoProClient:
         self.auto_forced_chain = False
         self.auto_start = True
         self.auto_save_replay = True
+        self.auto_reconcile = os.environ.get("YGO_AUTO_RECONCILE", "1").strip().lower() not in ("0", "false", "no", "off")
         self.compact_state = os.environ.get("YGO_COMPACT_STATE", "").strip().lower() in ("1", "true", "yes", "on")
         self._last_event_cursor = 0
 
@@ -71,6 +72,7 @@ class YgoProClient:
         auto_pass_chain: Optional[bool] = None,
         auto_forced_chain: Optional[bool] = None,
         auto_save_replay: Optional[bool] = None,
+        auto_reconcile: Optional[bool] = None,
         compact_state: Optional[bool] = None,
     ) -> dict[str, bool]:
         with self._cond:
@@ -89,6 +91,8 @@ class YgoProClient:
                 self.auto_forced_chain = bool(auto_forced_chain)
             if auto_save_replay is not None:
                 self.auto_save_replay = bool(auto_save_replay)
+            if auto_reconcile is not None:
+                self.auto_reconcile = bool(auto_reconcile)
             if compact_state is not None:
                 self.compact_state = bool(compact_state)
             return {
@@ -98,6 +102,7 @@ class YgoProClient:
                 "auto_pass_chain": self.auto_pass_chain,
                 "auto_forced_chain": self.auto_forced_chain,
                 "auto_save_replay": self.auto_save_replay,
+                "auto_reconcile": self.auto_reconcile,
                 "compact_state": self.compact_state,
             }
 
@@ -870,9 +875,13 @@ class YgoProClient:
             "size_bytes": len(raw_bytes),
         }
         players: Optional[list[str]] = None
+        replay_deck_ids: list[int] = []
         try:
             parsed = parse_yrp_bytes(raw_bytes, db=self.db, include_responses=False)
             players = parsed["players"]
+            for d in parsed["decks"]:
+                replay_deck_ids.extend(d.get("main_ids") or [])
+                replay_deck_ids.extend(d.get("extra_ids") or [])
             summary.update({
                 "format": parsed["header"]["format"],
                 "version_hex": parsed["header"]["version_hex"],
@@ -906,6 +915,17 @@ class YgoProClient:
                 summary["filename"] = saved_path.name
             except Exception as exc:
                 summary["save_error"] = str(exc)
+
+        if self.auto_reconcile:
+            try:
+                report = self.state.run_reconcile_audit(extra_card_ids=replay_deck_ids)
+                if not report["ok"] and summary.get("saved_path"):
+                    import json as _json
+                    rec_path = Path(summary["saved_path"]).with_suffix(".reconcile.json")
+                    rec_path.write_text(_json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                    summary["reconcile_path"] = str(rec_path)
+            except Exception:
+                pass
 
         self.state.replays.append(summary)
         self.state.last_replay = summary

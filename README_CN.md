@@ -92,9 +92,11 @@
 
 > 如需加载外部 YGOPro / YGOPro2 客户端目录（包含自定义卡图扩展包 `.ypk` 或最新卡库），可在环境变量中设置 `YGO_DATA_DIR` 覆盖默认的 `./data` 目录。设置 `YGO_COMPACT_STATE=1`（或调用 `ygo_configure({"compact_state": true})`）可精简墓地/除外/额外区重复字段；`ygo_wait_for_prompt` 在省略 `since_event_id` 时会自动从上次快照游标增量续接。
 
-### 2. Pi Agent 集成（滑动窗口快照裁剪 / 读一个丢一个）
+### 2. Pi Agent 集成（滑动窗口快照裁剪 & 终局自动对账）
 
 将 `integrations/pi/ygopro-mcp.ts` 放入 Pi 扩展目录（`~/.pi/agent/extensions/`）。默认开启**仅保留最新盘面模式**：通过 Pi 的 `context` 钩子在每次请求模型前将历史旧快照折叠为 1 行极简摘要（同时依赖 `duel.lingering_effects` 保留场外/延迟/自肃/决斗中1次/回合计数状态）。需要完整回溯时可随时通过 `/ygopro memory full`（或 `/ygopro prune off`、环境变量 `YGO_KEEP_ALL_SNAPSHOTS=1`、或 `ygo_configure({"keep_all_snapshots": true})`）切回**完全记住全部历史快照**，再用 `/ygopro memory latest` 切回省 Token 模式。
+
+**终局自动对账（默认开启）**：只要本局使用过“仅保留最新盘面”模式，工具层会在内存中持续保留本局全量回合事件时间线与各回合 `lingering_effects`；对局结束时服务端自动校验本局动作与录像双方卡组（`reconcile_report`），扩展端将完整时间线与对账单合并附上 `[AUTO-RECONCILE CHECK]` 提示词，促使 Agent 从头到尾对比两份内容，一旦对不上立即自动修代码并补测试。可通过 `/ygopro reconcile on|off` 或 `ygo_configure({"auto_reconcile": false})` 开关。
 
 ### 2. 终端 Agent 持久化 HTTP 桥接与 CLI 模式（可选）
 
