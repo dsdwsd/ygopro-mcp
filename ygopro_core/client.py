@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import random
 import socket
 import struct
@@ -49,6 +50,8 @@ class YgoProClient:
         self.auto_forced_chain = False
         self.auto_start = True
         self.auto_save_replay = True
+        self.compact_state = os.environ.get("YGO_COMPACT_STATE", "").strip().lower() in ("1", "true", "yes", "on")
+        self._last_event_cursor = 0
 
         self.current_deck: Optional[dict[str, list[int]]] = None
         self._raw_replays: list[bytes] = []
@@ -68,6 +71,7 @@ class YgoProClient:
         auto_pass_chain: Optional[bool] = None,
         auto_forced_chain: Optional[bool] = None,
         auto_save_replay: Optional[bool] = None,
+        compact_state: Optional[bool] = None,
     ) -> dict[str, bool]:
         with self._cond:
             if auto_trivial is not None:
@@ -85,6 +89,8 @@ class YgoProClient:
                 self.auto_forced_chain = bool(auto_forced_chain)
             if auto_save_replay is not None:
                 self.auto_save_replay = bool(auto_save_replay)
+            if compact_state is not None:
+                self.compact_state = bool(compact_state)
             return {
                 "auto_trivial": self.auto_trivial,
                 "auto_random_rps": self.auto_random_rps,
@@ -92,7 +98,29 @@ class YgoProClient:
                 "auto_pass_chain": self.auto_pass_chain,
                 "auto_forced_chain": self.auto_forced_chain,
                 "auto_save_replay": self.auto_save_replay,
+                "compact_state": self.compact_state,
             }
+
+    def _snapshot_locked(
+        self,
+        since_event_id: Optional[int] = None,
+        include_desc: bool = False,
+        compact: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        eff_since = self._last_event_cursor if since_event_id is None else int(since_event_id)
+        use_compact = self.compact_state if compact is None else bool(compact)
+        snap = self.state.snapshot(since_event_id=eff_since, include_desc=include_desc, compact=use_compact)
+        self._last_event_cursor = self.state._event_seq
+        return snap
+
+    def get_state(
+        self,
+        since_event_id: Optional[int] = None,
+        include_desc: bool = False,
+        compact: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        with self._cond:
+            return self._snapshot_locked(since_event_id=since_event_id, include_desc=include_desc, compact=compact)
 
     def _send_raw(self, data: bytes) -> None:
         with self._send_lock:
@@ -136,6 +164,7 @@ class YgoProClient:
         self.disconnect()
         self.state.reset_all()
         self._raw_replays.clear()
+        self._last_event_cursor = 0
         self._stop_flag = False
         self._self_ready = False
         self._start_sent = False
@@ -192,7 +221,8 @@ class YgoProClient:
                     if can_start:
                         self._send_raw(build_ctos_simple(CtosMessage.HS_START))
 
-        return self.state.snapshot()
+        with self._cond:
+            return self._snapshot_locked(since_event_id=0)
 
     def lobby_action(
         self,
@@ -250,7 +280,7 @@ class YgoProClient:
 
         time.sleep(0.25)
         with self._cond:
-            return self.state.snapshot()
+            return self._snapshot_locked()
 
     def send_chat(self, text: str) -> None:
         self._send_raw(build_ctos_chat(text))
@@ -280,7 +310,7 @@ class YgoProClient:
         if need_disconnect_only:
             self.disconnect()
             with self._cond:
-                snap = self.state.snapshot(since_event_id=since_id)
+                snap = self._snapshot_locked(since_event_id=since_id)
             snap["surrendered"] = True
             snap["match_forfeited"] = True
             return snap
@@ -328,7 +358,7 @@ class YgoProClient:
         with self._cond:
             if surrendered and self.state.stage == "ended":
                 self.state.pending_prompt = None
-            snap = self.state.snapshot(since_event_id=since_id)
+            snap = self._snapshot_locked(since_event_id=since_id)
 
         snap["surrendered"] = surrendered
         if forfeit_match:
@@ -415,7 +445,12 @@ class YgoProClient:
             }
         return parsed
 
-    def wait_for_prompt(self, timeout_sec: float = 30.0, since_event_id: int = 0) -> dict[str, Any]:
+    def wait_for_prompt(
+        self,
+        timeout_sec: float = 30.0,
+        since_event_id: Optional[int] = None,
+        compact: Optional[bool] = None,
+    ) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.1, min(timeout_sec, 120.0))
         with self._cond:
             while True:
@@ -429,7 +464,7 @@ class YgoProClient:
                 if rem <= 0:
                     break
                 self._cond.wait(timeout=rem)
-            return self.state.snapshot(since_event_id=since_event_id)
+            return self._snapshot_locked(since_event_id=since_event_id, compact=compact)
 
     def _resolve_card_in_pool(self, ident: Any, pool: list[int], pool_label: str) -> int:
         if isinstance(ident, int):
@@ -594,7 +629,7 @@ class YgoProClient:
         if wait:
             return self.wait_for_prompt(timeout_sec=timeout_sec, since_event_id=since_id)
         with self._cond:
-            return self.state.snapshot(since_event_id=since_id)
+            return self._snapshot_locked(since_event_id=since_id)
 
     def act_batch(
         self,
@@ -676,7 +711,7 @@ class YgoProClient:
             snap = self.wait_for_prompt(timeout_sec=step_timeout_sec, since_event_id=since_id)
         else:
             with self._cond:
-                snap = self.state.snapshot(since_event_id=since_id)
+                snap = self._snapshot_locked(since_event_id=since_id)
 
         snap["batch_executed"] = executed
         snap["batch_total"] = len(actions)

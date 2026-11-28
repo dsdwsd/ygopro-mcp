@@ -154,7 +154,142 @@ def test_all_prompts_and_validators():
     res_int = cli.act_batch([{"action": "battle_phase"}], stop_on_opponent_chain=True, wait_after=False)
     assert res_int["batch_status"] == "interrupted_by_opponent_chain" and res_int["batch_executed"] == 0
 
-    print("[PASS] All prompt decoders, validators, column warnings, banlist & batch checks passed!")
+    # 11. compact_state snapshot & wait_for_prompt event cursor checks
+    from ygopro_core.duel_state import DuelCard
+    from ygopro_core.enums import CardLocation
+    cli2 = YgoProClient(db)
+    cli2.state.connected = True
+    cli2.state.stage = "dueling"
+    cli2.state.cards = [
+        DuelCard(controller=0, location=CardLocation.HAND, sequence=0, position=0x2, code=89631139),
+        DuelCard(controller=0, location=CardLocation.GRAVE, sequence=0, position=0x1, code=14558127, disabled=True),
+        DuelCard(controller=0, location=CardLocation.EXTRA, sequence=0, position=0x2, code=69248256),
+        DuelCard(controller=1, location=CardLocation.GRAVE, sequence=0, position=0x1, code=23434538),
+    ]
+    cli2.state.add_event("draw", "me drew 1")
+    cli2.state.add_event("move", "graveyard check")
+    full_snap = cli2.get_state(since_event_id=0, compact=False)
+    cmp_snap = cli2.get_state(since_event_id=0, compact=True)
+    assert cmp_snap.get("compact") is True
+    assert "controller" in full_snap["duel"]["me"]["grave"][0]
+    assert "controller" not in cmp_snap["duel"]["me"]["grave"][0]
+    assert cmp_snap["duel"]["me"]["grave"][0]["name"] and cmp_snap["duel"]["me"]["grave"][0]["disabled"] is True
+    assert cmp_snap["duel"]["me"]["grave"][0]["attr"] == ["FIRE"] and cmp_snap["duel"]["me"]["grave"][0]["race"] == ["Zombie"]
+    assert len(json.dumps(cmp_snap, ensure_ascii=False)) < len(json.dumps(full_snap, ensure_ascii=False))
+
+    cfg = cli2.configure(compact_state=True)
+    assert cfg["compact_state"] is True
+    cli2.state.pending_prompt = {"prompt_type": "SelectIdleCmd", "summons": [], "spsummons": [], "pos_changes": [], "msets": [], "ssets": [], "activatables": []}
+    s1 = cli2.wait_for_prompt(timeout_sec=0.2)
+    assert s1.get("compact") is True and len(s1["events"]) == 0  # already consumed by cmp_snap cursor
+    s1_all = cli2.wait_for_prompt(timeout_sec=0.2, since_event_id=0)
+    assert len(s1_all["events"]) == 2
+    cli2.state.add_event("draw", "turn 2 drew 1")
+    s2 = cli2.wait_for_prompt(timeout_sec=0.2)  # since_event_id=None -> incremental from cursor!
+    assert len(s2["events"]) == 1 and s2["events"][0]["summary"] == "turn 2 drew 1"
+
+    # 12. Lingering / delayed / card_applied / player_hints persistence checks
+    from ygopro_core.protocol import GPS
+    cli3 = YgoProClient(db)
+    cli3.state.connected = True
+    cli3.state.stage = "dueling"
+    cli3.state.is_first = True
+    cli3.state.turn = 2
+    cli3.state.turn_player = 1  # opponent turn
+
+    # a) PLAYER_HINT add & remove (e.g. lingering restriction)
+    cli3.state.handle_game_message(GameMessage.PLAYER_HINT, {"player": 0, "hint_type": 6, "data": 123456})
+    # b) CARD_HINT on opponent Link monster (e.g. I:P Masquerena protection) & CARD_TARGET
+    ip_target = DuelCard(controller=1, location=CardLocation.MONSTER_ZONE, sequence=2, position=0x1, code=29301450)
+    cli3.state.cards = [ip_target]
+    cli3.state.handle_game_message(GameMessage.CARD_HINT, {
+        "gps": GPS(controller=1, location=CardLocation.MONSTER_ZONE, sequence=2, position=0x1),
+        "hint_type": 2,
+        "data": 65741786,  # I:P Masquerena
+    })
+    # c) Mirrorjade (44146295) leaves field and resolves in Grave -> expires at end of Turn 2
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 44146295, "chain_player": 1, "chain_loc": CardLocation.GRAVE, "chain_seq": 0, "desc": 0,
+        "gps": GPS(controller=1, location=CardLocation.GRAVE, sequence=0, position=0),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+    # d) Dominus / Tenkyu-style card (70088809 调和之天救龙) resolves on Turn 2 by me (0) -> "直到下次的自己回合的结束时" -> Turn 3
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 70088809, "chain_player": 0, "chain_loc": CardLocation.HAND, "chain_seq": 0, "desc": 0,
+        "gps": GPS(controller=0, location=CardLocation.HAND, sequence=0, position=0),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+    # e) Paradise of the Sacred Beasts (65861210 三幻魔的失乐园) resolves -> lingering spell/trap immunity
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 65861210, "chain_player": 1, "chain_loc": CardLocation.SZONE if hasattr(CardLocation, "SZONE") else CardLocation.SPELL_ZONE, "chain_seq": 5, "desc": 0,
+        "gps": GPS(controller=1, location=CardLocation.SPELL_ZONE, sequence=5, position=0x1),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+
+    snap_t2 = cli3.get_state(since_event_id=0, compact=True)
+    le2 = snap_t2["duel"]["lingering_effects"]
+    assert "me" in le2["player_hints"]
+    assert any("I：P" in str(x) or "65741786" in str(x) or "百变莱娜" in str(x) for x in le2["card_applied"])
+    names_t2 = [r["name"] for r in le2["resolved_lingering"]]
+    assert "冰剑龙 幻冰龙" in names_t2 and "调和之天救龙" in names_t2 and "三幻魔的失乐园" in names_t2
+
+    # Advance to Turn 3 (me): Mirrorjade's Turn 2 End Phase effect (unless ② next-turn clause) and Tenkyu (expire_turn=3)
+    cli3.state.handle_game_message(GameMessage.NEW_TURN, {"player": 0})
+    snap_t3 = cli3.get_state(since_event_id=0, compact=True)
+    names_t3 = [r["name"] for r in snap_t3["duel"]["lingering_effects"]["resolved_lingering"]]
+    assert "调和之天救龙" in names_t3 and "三幻魔的失乐园" in names_t3
+
+    # Advance to Turn 4 (opponent): 调和之天救龙 (expired at end of Turn 3) is pruned!
+    cli3.state.handle_game_message(GameMessage.NEW_TURN, {"player": 1})
+    snap_t4 = cli3.get_state(since_event_id=0, compact=True)
+    names_t4 = [r["name"] for r in snap_t4["duel"]["lingering_effects"]["resolved_lingering"]]
+    assert "调和之天救龙" not in names_t4
+
+    # f) Permanent duel-long restrictions: 圣王的粉碎 (97045737) from Hand, 灵王的波动 (40366667) from SZone (no rest-of-duel lock!), 撕裂时间的魔瞳 (19403423)
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 97045737, "chain_player": 0, "chain_loc": CardLocation.HAND, "chain_seq": 0, "desc": 0,
+        "gps": GPS(controller=0, location=CardLocation.HAND, sequence=0, position=0),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 40366667, "chain_player": 0, "chain_loc": CardLocation.SPELL_ZONE, "chain_seq": 1, "desc": 0,
+        "gps": GPS(controller=0, location=CardLocation.SPELL_ZONE, sequence=1, position=0x1),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 19403423, "chain_player": 1, "chain_loc": CardLocation.SPELL_ZONE, "chain_seq": 2, "desc": 0,
+        "gps": GPS(controller=1, location=CardLocation.SPELL_ZONE, sequence=2, position=0x1),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+
+    for _ in range(6):
+        cli3.state.handle_game_message(GameMessage.NEW_TURN, {"player": 0})
+    # g) Once-per-duel effect: 拯救的桥梁 (5611760)
+    cli3.state.handle_game_message(GameMessage.CHAINING, {
+        "code": 5611760, "chain_player": 0, "chain_loc": CardLocation.GRAVE, "chain_seq": 0, "desc": 0,
+        "gps": GPS(controller=0, location=CardLocation.GRAVE, sequence=0, position=0),
+    })
+    cli3.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+    cli3.state.handle_game_message(GameMessage.CHAIN_END, {})
+    for _ in range(3):
+        cli3.state.handle_game_message(GameMessage.NEW_TURN, {"player": 1})
+    snap_t10 = cli3.get_state(since_event_id=0, compact=True)
+    res_t10 = snap_t10["duel"]["lingering_effects"]["resolved_lingering"]
+    names_t10 = [r["name"] for r in res_t10]
+    assert "圣王的粉碎" in names_t10 and "撕裂时间的魔瞳" in names_t10 and "拯救的桥梁" in names_t10
+    assert "灵王的波动" not in names_t10  # activated from SZone, so no rest-of-duel lock!
+    morganite = next(r for r in res_t10 if r["name"] == "撕裂时间的魔瞳")
+    assert morganite["duration"] == "rest_of_duel" and "通常抽卡变成2张" in morganite["clause"]
+    bridge = next(r for r in res_t10 if r["name"] == "拯救的桥梁")
+    assert bridge["duration"] == "once_per_duel" and "在决斗中各能适用1次" in bridge["clause"]
+
+    print("[PASS] All prompt decoders, validators, column warnings, banlist, compact, cursor & lingering effect checks passed!")
 
 
 def test_mcp_stdio_live_ai():

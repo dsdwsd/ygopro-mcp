@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Optional
@@ -88,6 +89,36 @@ class DuelCard:
             d["hints"] = list(self.hints)
         return d
 
+    def to_compact_dict(self, db: CardDatabase, hide_secret: bool = False) -> dict[str, Any]:
+        """Compact card summary for graveyard/removed/extra zones: drops redundant controller/location/position."""
+        if hide_secret and self.code == 0:
+            return {"seq": self.sequence, "code": 0, "name": "Unknown(Face-down/Hidden)"}
+        info = self.info if self.info.id else db.get_card(self.code)
+        d: dict[str, Any] = {
+            "seq": self.sequence,
+            "code": self.code,
+            "name": info.name if self.code else "Face-down/Unknown",
+        }
+        if self.code:
+            d["type"] = format_type(info.type)
+            if info.type & 0x1:
+                if info.type & 0x4000000:
+                    d["link"] = info.level
+                    d["atk"] = info.attack
+                else:
+                    d["lv"] = info.level
+                    d["atk"] = info.attack
+                    d["def"] = info.defense
+                d["attr"] = format_attribute(info.attribute)
+                d["race"] = format_race(info.race)
+        if self.disabled:
+            d["disabled"] = True
+        if self.counters:
+            d["counters"] = {db.get_counter_name(k): v for k, v in self.counters.items() if v > 0}
+        if self.hints:
+            d["hints"] = list(self.hints)
+        return d
+
 
 @dataclass
 class ChainItem:
@@ -163,6 +194,9 @@ class DuelState:
         self.disabled_zone_mask = 0
         self.cards: list[DuelCard] = []
         self.chains: list[ChainItem] = []
+        self.player_hints: dict[int, list[str]] = {0: [], 1: []}
+        self.global_hints: list[dict[str, Any]] = []
+        self.lingering_records: list[dict[str, Any]] = []
         self.last_hint = ""
         self.select_hint = ""
         self.win_info: Optional[dict[str, Any]] = None
@@ -549,7 +583,7 @@ class DuelState:
             self.deck_counts = {k: v for k, v in parsed.items() if k.startswith("p")}
 
     def handle_game_message(self, gm_id: int, parsed: dict[str, Any]) -> None:
-        gm = parsed.get("gm")
+        gm = parsed.get("gm") if parsed.get("gm") is not None else gm_id
         if gm == GameMessage.RETRY:
             self.retry_count += 1
             self.last_error = "Server returned MSG_RETRY: previous response was rejected as invalid."
@@ -611,7 +645,10 @@ class DuelState:
             return
 
         if gm == GameMessage.SHOW_HINT:
-            self.add_event("show_hint", parsed["text"])
+            txt = parsed["text"]
+            self.add_event("show_hint", txt)
+            if txt:
+                self._record_global_hint(txt)
             return
 
         if gm == GameMessage.HINT:
@@ -624,15 +661,26 @@ class DuelState:
             elif ht in (2, 4, 5):
                 txt = self.db.format_desc(val)
                 self.add_event("hint", txt)
+                if txt:
+                    self._record_global_hint(txt)
             elif ht == 6:
-                self.add_event("hint", f"Race hint: {format_race(val)}")
+                txt = f"Race hint: {format_race(val)}"
+                self.add_event("hint", txt)
+                self._record_global_hint(txt)
             elif ht == 7:
-                self.add_event("hint", f"Attribute hint: {format_attribute(val)}")
+                txt = f"Attribute hint: {format_attribute(val)}"
+                self.add_event("hint", txt)
+                self._record_global_hint(txt)
             elif ht in (8, 10):
                 c = self.db.get_card(val)
-                self.add_event("hint", f"Card shown: {c.name} ({val})")
+                txt = f"Card shown: {c.name} ({val})"
+                self.add_event("hint", txt)
+                if ht == 8 and c.name:
+                    self._record_global_hint(f"Card effect hint: {c.name} ({val})")
             elif ht == 9:
-                self.add_event("hint", f"Number hint: {val}")
+                txt = f"Number hint: {val}"
+                self.add_event("hint", txt)
+                self._record_global_hint(txt)
             return
 
         if gm == GameMessage.UPDATE_DATA:
@@ -713,6 +761,8 @@ class DuelState:
             self.turn += 1
             self.turn_player = self.local_player(parsed["player"])
             who = "me" if self.turn_player == 0 else "opponent"
+            self.lingering_records = [r for r in self.lingering_records if r.get("expire_turn", 0) >= self.turn]
+            self.global_hints = [h for h in self.global_hints if h.get("turn", 0) >= self.turn - 1]
             self.add_event("new_turn", f"Turn {self.turn} ({who})")
             return
 
@@ -800,7 +850,9 @@ class DuelState:
         if gm == GameMessage.CHAIN_SOLVED:
             idx = parsed["chain_index"] - 1
             if 0 <= idx < len(self.chains):
-                self.chains[idx].status = "solved"
+                item = self.chains[idx]
+                item.status = "solved"
+                self._record_lingering_from_chain(item)
             return
 
         if gm == GameMessage.CHAIN_NEGATED:
@@ -1023,8 +1075,28 @@ class DuelState:
 
         if gm == GameMessage.PLAYER_HINT:
             lp = self.local_player(parsed["player"])
-            if parsed["data"] == 38723936 and lp == 0:
-                self.cant_check_grave = (parsed["hint_type"] == 6)
+            ht = parsed["hint_type"]
+            val = parsed["data"]
+            if val == 38723936 and lp == 0:
+                self.cant_check_grave = (ht == 6)
+            if lp in (0, 1):
+                if ht == 7:
+                    rem = self.db.format_desc(val)
+                    self.player_hints[lp] = [h for h in self.player_hints[lp] if h != rem]
+                else:
+                    txt = ""
+                    if ht in (1, 5):
+                        txt = str(val)
+                    elif ht == 2:
+                        txt = self.db.get_card(val).name
+                    elif ht == 3:
+                        txt = "/".join(format_race(val))
+                    elif ht == 4:
+                        txt = "/".join(format_attribute(val))
+                    elif ht == 6:
+                        txt = self.db.format_desc(val)
+                    if txt and txt not in self.player_hints[lp]:
+                        self.player_hints[lp].append(txt)
             return
 
         if gm == GameMessage.MISSED_EFFECT:
@@ -1882,16 +1954,189 @@ class DuelState:
 
     # ---------- State Snapshot for Agents ----------
 
-    def snapshot(self, since_event_id: int = 0, include_desc: bool = False) -> dict[str, Any]:
-        def _zone_cards(ctrl: int, loc: int, hide_secret: bool = False) -> list[dict[str, Any]]:
+    def _record_global_hint(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        for h in self.global_hints:
+            if h.get("turn") == self.turn and h.get("text") == clean:
+                return
+        self.global_hints.append({"turn": self.turn, "text": clean})
+        if len(self.global_hints) > 16:
+            self.global_hints = self.global_hints[-16:]
+
+    def _record_lingering_from_chain(self, item: ChainItem) -> None:
+        if not item.code:
+            return
+        info = self.db.get_card(item.code)
+        desc = (info.desc or "").strip()
+        if not desc:
+            return
+
+        # Extract clauses with delayed, lingering, restriction, once-per-duel, or lingering-immunity semantics
+        lingering_kw = re.compile(
+            r"(这次决斗中|这场决斗中|本次决斗中|在决斗中.*?(?:只能|各能|1次)|once per Duel|for the rest of this Duel|rest of this Duel|"
+            r"结束阶段|准备阶段|主要阶段|战斗阶段|回合结束|下个回合|下回合|下次的自己回合|"
+            r"这个回合|不能把|不能从|不能将|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
+            r"适用|全部破坏|无效并除外|直到.*除外|End Phase|Standby Phase|until the end|"
+            r"next turn|next of your turns|cannot|for the rest of this turn|unaffected by)",
+            re.IGNORECASE,
+        )
+        opd_kw = re.compile(r"在决斗中.*?(?:只能|各能|1次)|once per Duel", re.IGNORECASE)
+        # Split into paragraphs first so "这次决斗中，以下效果各适用。\n●...\n●..." stays grouped
+        paragraphs = [p.strip() for p in re.split(r"[\r\n]+", desc) if p.strip()]
+        matched: list[str] = []
+        i = 0
+        while i < len(paragraphs):
+            para = paragraphs[i]
+            # Collect contiguous bullet lines (● ...) belonging to a lingering/duel-long header
+            if lingering_kw.search(para) and not re.fullmatch(r"这个卡名.*1回合.*(?:使用|发动|适用)1次[^。]*。?", para):
+                if i + 1 < len(paragraphs) and paragraphs[i + 1].lstrip().startswith("●"):
+                    group = [para]
+                    j = i + 1
+                    while j < len(paragraphs) and paragraphs[j].lstrip().startswith("●"):
+                        group.append(paragraphs[j])
+                        j += 1
+                    matched.append(" ".join(group))
+                    i = j
+                    continue
+                # Within a multi-sentence paragraph, keep sentences relevant to lingering/delayed/restriction/OPD
+                sents = [s.strip() for s in re.split(r"。+", para) if s.strip()]
+                kept_sents: list[str] = []
+                for s in sents:
+                    if lingering_kw.search(s):
+                        if re.fullmatch(r"这个卡名.*1回合.*(?:使用|发动|适用)1次", s) and not opd_kw.search(s):
+                            continue
+                        # If a restriction explicitly requires activating from Hand (e.g. 圣王的粉碎 / 灵王的波动), skip when Set on field
+                        if (
+                            re.search(r"从手卡发动的场合|activated.*from your hand", s, re.IGNORECASE)
+                            and item.location != CardLocation.HAND
+                        ):
+                            continue
+                        kept_sents.append(s)
+                if kept_sents:
+                    matched.append("。".join(kept_sents))
+            i += 1
+        if not matched:
+            return
+
+        summary_clause = "；".join(matched)
+        if len(summary_clause) > 260:
+            summary_clause = summary_clause[:257] + "..."
+
+        full_match_text = summary_clause
+        cur_turn = max(1, self.turn)
+        if re.search(r"这次决斗中|这场决斗中|本次决斗中|for the rest of this Duel|rest of this Duel", full_match_text, re.IGNORECASE):
+            expire_turn = 999999
+            duration = "rest_of_duel"
+        elif opd_kw.search(full_match_text):
+            expire_turn = 999999
+            duration = "once_per_duel"
+        elif re.search(r"下次的自己回合|下一次的自己回合|next of your turns|your next turn", full_match_text, re.IGNORECASE):
+            # If triggered on own turn N, next own turn is N+2; if triggered on opponent turn N, next own turn is N+1.
+            expire_turn = cur_turn + (2 if item.controller == self.turn_player else 1)
+            duration = "until_next_own_turn_end"
+        elif re.search(r"直到下个?回合|下个回合|下回合|next turn", full_match_text, re.IGNORECASE):
+            expire_turn = cur_turn + 1
+            duration = "until_next_turn_end"
+        elif re.search(r"不受.*影响|不会成为.*对象|不会被.*破坏", full_match_text) and not re.search(r"这个回合|直到", full_match_text):
+            expire_turn = cur_turn + 4
+            duration = "lingering_protection"
+        else:
+            expire_turn = cur_turn
+            duration = "until_turn_end"
+
+        by = "me" if item.controller == 0 else "opponent"
+        rec = {
+            "turn": cur_turn,
+            "expire_turn": expire_turn,
+            "duration": duration,
+            "by": by,
+            "code": item.code,
+            "name": item.name or info.name,
+            "source_loc": format_location(item.location, item.sequence),
+            "clause": summary_clause,
+        }
+        if item.desc:
+            rec["effect_desc"] = item.desc
+        for existing in self.lingering_records:
+            if (
+                existing.get("turn") == cur_turn
+                and existing.get("by") == by
+                and existing.get("code") == item.code
+                and existing.get("clause") == summary_clause
+            ):
+                return
+        self.lingering_records.append(rec)
+        if len(self.lingering_records) > 20:
+            self.lingering_records = self.lingering_records[-20:]
+
+    def _build_lingering_effects_summary(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        ph: dict[str, list[str]] = {}
+        if self.player_hints[0]:
+            ph["me"] = list(self.player_hints[0])
+        if self.player_hints[1]:
+            ph["opponent"] = list(self.player_hints[1])
+        if ph:
+            out["player_hints"] = ph
+
+        card_applied: list[dict[str, Any]] = []
+        for c in self.cards:
+            if not (c.location & (CardLocation.ONFIELD | CardLocation.REMOVED)):
+                continue
+            if not (c.hints or c.disabled or c.targets):
+                continue
+            owner = "me" if c.controller == 0 else "opponent"
+            loc = format_location(c.location, c.sequence)
+            cname = c.info.name if (c.code > 0 and c.info.name) else (self.db.get_card(c.code).name if c.code > 0 else "Unknown")
+            entry: dict[str, Any] = {"card": f"{owner} {cname} ({loc}, seq={c.sequence})"}
+            if c.hints:
+                entry["hints"] = list(c.hints)
+            if c.disabled:
+                entry["disabled"] = True
+            if c.targets:
+                tlist = []
+                for tc, tl, ts in c.targets:
+                    tcard = self.gcs_card_get(tc, tl, ts, create=False)
+                    tname = tcard.info.name if (tcard and tcard.code > 0 and tcard.info.name) else "Card"
+                    tlist.append(f"{'me' if tc == 0 else 'opponent'} {tname} ({format_location(tl, ts)}, seq={ts})")
+                entry["targets"] = tlist
+            card_applied.append(entry)
+        if card_applied:
+            out["card_applied"] = card_applied
+
+        active_resolved = [r for r in self.lingering_records if r.get("expire_turn", 0) >= max(1, self.turn)]
+        if active_resolved:
+            out["resolved_lingering"] = active_resolved
+
+        if self.global_hints:
+            out["global_hints"] = list(self.global_hints)
+        return out
+
+    def snapshot(self, since_event_id: int = 0, include_desc: bool = False, compact: bool = False) -> dict[str, Any]:
+        def _zone_cards(ctrl: int, loc: int, hide_secret: bool = False, use_compact: bool = False) -> list[dict[str, Any]]:
             lst = [c for c in self.cards if c.controller == ctrl and c.location == loc]
             lst.sort(key=lambda x: x.sequence)
             out = []
             for c in lst:
-                cd = c.to_dict(self.db, hide_secret=hide_secret, include_desc=include_desc)
+                if use_compact:
+                    cd = c.to_compact_dict(self.db, hide_secret=hide_secret)
+                else:
+                    cd = c.to_dict(self.db, hide_secret=hide_secret, include_desc=include_desc)
                 ovs = self.gcs_overlay_elements(c)
                 if ovs:
-                    cd["overlay_materials"] = [o.to_dict(self.db, hide_secret=hide_secret) for o in ovs]
+                    cd["overlay_materials"] = [
+                        (o.to_compact_dict(self.db, hide_secret=hide_secret) if use_compact else o.to_dict(self.db, hide_secret=hide_secret))
+                        for o in ovs
+                    ]
+                if c.targets:
+                    tlist = []
+                    for tc, tl, ts in c.targets:
+                        tcard = self.gcs_card_get(tc, tl, ts, create=False)
+                        tname = tcard.info.name if (tcard and tcard.code > 0 and tcard.info.name) else "Card"
+                        tlist.append(f"{'me' if tc == 0 else 'opponent'} {tname} ({format_location(tl, ts)}, seq={ts})")
+                    cd["targets"] = tlist
                 out.append(cd)
             return out
 
@@ -1899,18 +2144,27 @@ class DuelState:
             return sum(1 for c in self.cards if c.controller == ctrl and c.location == loc)
 
         new_events = [e for e in self.events if e["id"] > since_event_id]
-
-        return {
-            "connected": self.connected,
-            "stage": self.stage,
-            "lobby": {
+        lobby_data: dict[str, Any]
+        if compact and self.stage == "dueling":
+            lobby_data = {
+                "self_slot": self.self_slot,
+                "room_mode": self.room_mode,
+                "players": [p.get("name") for p in self.players.values()],
+            }
+        else:
+            lobby_data = {
                 "self_slot": self.self_slot,
                 "is_host": self.is_host,
                 "room_mode": self.room_mode,
                 "master_rule": self.master_rule,
                 "players": list(self.players.values()),
                 "watch_count": self.watch_count,
-            },
+            }
+
+        snap: dict[str, Any] = {
+            "connected": self.connected,
+            "stage": self.stage,
+            "lobby": lobby_data,
             "duel": {
                 "match_score": self.match_score,
                 "is_first": self.is_first,
@@ -1927,9 +2181,9 @@ class DuelState:
                     "hand": _zone_cards(0, CardLocation.HAND),
                     "monster_zone": _zone_cards(0, CardLocation.MONSTER_ZONE),
                     "spell_zone": _zone_cards(0, CardLocation.SPELL_ZONE),
-                    "grave": _zone_cards(0, CardLocation.GRAVE),
-                    "removed": _zone_cards(0, CardLocation.REMOVED),
-                    "extra": _zone_cards(0, CardLocation.EXTRA),
+                    "grave": _zone_cards(0, CardLocation.GRAVE, use_compact=compact),
+                    "removed": _zone_cards(0, CardLocation.REMOVED, use_compact=compact),
+                    "extra": _zone_cards(0, CardLocation.EXTRA, use_compact=compact),
                 },
                 "opponent": {
                     "deck_count": _count(1, CardLocation.DECK),
@@ -1944,8 +2198,8 @@ class DuelState:
                     ],
                     "monster_zone": _zone_cards(1, CardLocation.MONSTER_ZONE, hide_secret=True),
                     "spell_zone": _zone_cards(1, CardLocation.SPELL_ZONE, hide_secret=True),
-                    "grave": _zone_cards(1, CardLocation.GRAVE),
-                    "removed": _zone_cards(1, CardLocation.REMOVED, hide_secret=True),
+                    "grave": _zone_cards(1, CardLocation.GRAVE, use_compact=compact),
+                    "removed": _zone_cards(1, CardLocation.REMOVED, hide_secret=True, use_compact=compact),
                     "extra_count": _count(1, CardLocation.EXTRA),
                     "extra_faceup": [
                         c.to_dict(self.db, hide_secret=True, include_desc=include_desc)
@@ -1957,6 +2211,7 @@ class DuelState:
                     ],
                 },
                 "chains": [ch.to_dict() for ch in self.chains],
+                "lingering_effects": self._build_lingering_effects_summary(),
             },
             "pending_prompt": self.pending_prompt,
             "last_error": self.last_error,
@@ -1965,5 +2220,8 @@ class DuelState:
             "last_replay": self.last_replay,
             "latest_event_id": self._event_seq,
             "events": new_events,
-            "recent_chat": self.chat_log[-10:],
+            "recent_chat": self.chat_log[-3:] if compact else self.chat_log[-10:],
         }
+        if compact:
+            snap["compact"] = True
+        return snap

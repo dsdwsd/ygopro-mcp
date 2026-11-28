@@ -21,7 +21,7 @@
    - 仅依赖 `socket`、`struct`、`sqlite3`、`lzma`、`urllib.request`、`html.parser`、`zipfile`、`threading`、`http.server`、`json` 等内置模块，无需 `pip install` 任何第三方包，无需图形客户端或 C++ 动态库（`ocgcore.dll`），跨平台即拷即用。
 2. **原生二进制协议直连与视角归一化状态机**
    - 完整实现 YGOPro / YGOPro2 TCP 协议栈（`CLIENT_VERSION = 0x1362 / 4962`，覆盖 18 种 `CTOS`、22 种 `STOC`、89 种 `GameMessage` 与 23 种 `Query` 掩码，兼容 YGOPro2 / Sibyl 扩展消息与多种数据包变体），内置后台接收线程与 `CTOS_TIME_CONFIRM` 自动心跳保活。
-   - **视角自动归一化**：无论先攻或后攻，统一映射为 `me` / `opponent` 视角；完整维护房间大厅、LP、回合阶段、全区域卡牌（主怪兽区、额外怪兽区 EMZ、魔陷/场地/灵摆区、墓地、除外、额外卡组）、超量叠放素材（`Overlay`）、指示物、装备/永续指向、无效化与苏生限制状态、当前连锁栈及增量事件日志（`since_event_id`），并对未知对手卡牌严格执行暗牌遮罩（同时保留已公开手牌与表侧额外情报）。
+   - **视角自动归一化与常驻残存效果追踪**：无论先攻或后攻，统一映射为 `me` / `opponent` 视角；完整维护房间大厅、LP、回合阶段、全区域卡牌、超量叠放素材、指示物、装备/指向、无效化与苏生限制、当前连锁栈及增量事件日志，并内置 **`lingering_effects` 常驻汇总区**（全量追踪 `PLAYER_HINT` 玩家自肃、`CARD_HINT`/指向赋予抗性如 I：P 莱娜 / 失乐园保护、离场延迟触发如冰剑龙结束阶段破坏、整场决斗自肃如圣王/灵王/魔瞳以及“决斗中1次”已用状态），确保客户端裁剪旧快照后最新盘面依然信息无损。
 3. **组合预校验求解器・彻底告别 `MSG_RETRY` 死循环**
    - 针对 LLM 直接输出动作极易触发非法字节流导致服务端返回 `MSG_RETRY` 甚至断线的痛点，完整解码并在本地预校验 **21 种交互提示（Prompt）** 及 BO3 换备响应。
    - **内置数学求解器与逆波兰虚拟机（RPN VM）**：自动预计算同调/仪式等双等级精确与超额凑数（`SelectSum`，精确复刻 `Ocgcore` 最小子集溢出规则）、祭品解放组合（`SelectTribute`），并通过字节码虚拟机解析 `AnnounceCard` 宣言条件直接给出合法候选卡列表，实测 AI 完整对局达成 **`retry_count == 0`**。
@@ -47,6 +47,7 @@
 - `ygopro_core/client.py` — 线程安全的 `YgoProClient`，内置心跳保活、自动录像捕获、无损 `surrender()`、BO3 换备构造器、`act_batch()` 与 `wait_for_prompt()`。
 - `mcp_server.py` — 标准 MCP JSON-RPC 2.0 `stdio` 服务端（共 18 个工具，自动兼容换行 JSON 与 `Content-Length` 头部帧）。
 - `mcp_http_bridge.py` & `pi_play_cli.py` — 可选的本地持久化 HTTP 转 `stdio` 守护桥接服务（默认 `127.0.0.1:19233`）与紧凑盘面格式化 CLI 工具。
+- `integrations/pi/ygopro-mcp.ts` — Pi Agent 参考扩展：内置**滑动窗口快照裁剪**（通过 `context` 钩子自动折叠历史旧快照、只保留最新 1 份完整盘面）并默认启用 `YGO_COMPACT_STATE=1`。
 - `data/` — 内置卡牌数据库、词条配置、禁卡表、测试扩展包、`replay/` 录像目录与预置 `.ydk` 卡组。
 
 ## 🛠️ MCP 工具一览
@@ -64,7 +65,7 @@
 | `ygo_wait_for_prompt` | 带超时阻塞等待下一个需要玩家决策的 `pending_prompt`、换备阶段或决斗结束。 |
 | `ygo_act` | 对当前 `pending_prompt` 进行本地合法性校验并提交响应（亦支持传入 `{"action":"surrender"}`），可选等待下一提示返回。 |
 | `ygo_act_batch` | 在单次调用中按序提交多步动作；遇对手连锁、提示不匹配或决斗结束时自动安全中断。 |
-| `ygo_configure` | 动态调整自动化策略：`auto_trivial`、`auto_random_rps`、`auto_select_tp`、`auto_pass_chain`、`auto_forced_chain`、`auto_save_replay`。 |
+| `ygo_configure` | 动态调整自动化与精简策略：`auto_trivial`、`auto_random_rps`、`auto_select_tp`、`auto_pass_chain`、`auto_forced_chain`、`auto_save_replay`、`compact_state`。 |
 | `ygo_chat` | 向房间/对手发送 UTF-16LE 聊天消息（或人机房指令）。 |
 | `ygo_surrender` | 安全发起投降并等待 `.yrp` 录像捕获及终局/换备结算；支持自定义录像保存名及整场 BO3 弃权。 |
 | `ygo_list_replays` | 列出当前会话捕获的录像以及 `data/replay/` 目录下已保存的所有 `.yrp` 录像摘要。 |
@@ -89,7 +90,11 @@
 }
 ```
 
-> 如需加载外部 YGOPro / YGOPro2 客户端目录（包含自定义卡图扩展包 `.ypk` 或最新卡库），可在环境变量中设置 `YGO_DATA_DIR` 覆盖默认的 `./data` 目录。
+> 如需加载外部 YGOPro / YGOPro2 客户端目录（包含自定义卡图扩展包 `.ypk` 或最新卡库），可在环境变量中设置 `YGO_DATA_DIR` 覆盖默认的 `./data` 目录。设置 `YGO_COMPACT_STATE=1`（或调用 `ygo_configure({"compact_state": true})`）可精简墓地/除外/额外区重复字段；`ygo_wait_for_prompt` 在省略 `since_event_id` 时会自动从上次快照游标增量续接。
+
+### 2. Pi Agent 集成（滑动窗口快照裁剪 / 读一个丢一个）
+
+将 `integrations/pi/ygopro-mcp.ts` 放入 Pi 扩展目录（`~/.pi/agent/extensions/`）。该扩展通过 Pi 的 `context` 钩子在每次请求模型前自动裁剪旧的 `ygopro_mcp` 盘面快照——**仅保留最新 1 份完整快照**、将更早轮次折叠为 1 行极简摘要，大幅降低 Token 消耗与长盘面推理烧绳超时风险。
 
 ### 2. 终端 Agent 持久化 HTTP 桥接与 CLI 模式（可选）
 

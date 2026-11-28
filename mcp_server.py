@@ -147,12 +147,13 @@ class YgoMcpServer:
             },
             {
                 "name": "ygo_get_state",
-                "description": "Get full current room + duel state (LP, turn, phase, hand, both fields, graves, banished, extra, chains, events, pending_prompt).",
+                "description": "Get current room + duel state (LP, turn, phase, hand, both fields, graves, banished, extra, chains, events, pending_prompt).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "since_event_id": {"type": "integer", "default": 0},
                         "include_desc": {"type": "boolean", "default": False, "description": "Include full card effect text on every zone card."},
+                        "compact": {"type": "boolean", "description": "Compact graveyard/removed/extra entries to cut token size (defaults to compact_state config)."},
                     },
                 },
             },
@@ -163,7 +164,8 @@ class YgoMcpServer:
                     "type": "object",
                     "properties": {
                         "timeout_sec": {"type": "number", "default": 30.0},
-                        "since_event_id": {"type": "integer", "default": 0},
+                        "since_event_id": {"type": "integer", "description": "Optional event cursor; omit to return only events since the previous snapshot."},
+                        "compact": {"type": "boolean", "description": "Compact graveyard/removed/extra entries to cut token size (defaults to compact_state config)."},
                     },
                 },
             },
@@ -231,6 +233,7 @@ class YgoMcpServer:
                         "auto_pass_chain": {"type": "boolean"},
                         "auto_forced_chain": {"type": "boolean"},
                         "auto_save_replay": {"type": "boolean"},
+                        "compact_state": {"type": "boolean", "description": "If true, omit redundant controller/location/position metadata on grave/removed/extra cards and trim chat log across all snapshots."},
                     },
                 },
             },
@@ -402,16 +405,19 @@ class YgoMcpServer:
             )
 
         if name == "ygo_get_state":
-            with self.client._cond:
-                return self.client.state.snapshot(
-                    since_event_id=int(args.get("since_event_id", 0)),
-                    include_desc=bool(args.get("include_desc", False)),
-                )
+            since_ev = args.get("since_event_id")
+            return self.client.get_state(
+                since_event_id=int(since_ev) if since_ev is not None else 0,
+                include_desc=bool(args.get("include_desc", False)),
+                compact=args.get("compact"),
+            )
 
         if name == "ygo_wait_for_prompt":
+            since_ev = args.get("since_event_id")
             return self.client.wait_for_prompt(
                 timeout_sec=float(args.get("timeout_sec", 30.0)),
-                since_event_id=int(args.get("since_event_id", 0)),
+                since_event_id=int(since_ev) if since_ev is not None else None,
+                compact=args.get("compact"),
             )
 
         if name == "ygo_act":
@@ -438,6 +444,7 @@ class YgoMcpServer:
                 auto_pass_chain=args.get("auto_pass_chain"),
                 auto_forced_chain=args.get("auto_forced_chain"),
                 auto_save_replay=args.get("auto_save_replay"),
+                compact_state=args.get("compact_state"),
             )
 
         if name == "ygo_chat":

@@ -21,7 +21,7 @@
    - Built exclusively on Python's standard library (`socket`, `struct`, `sqlite3`, `lzma`, `urllib.request`, `html.parser`, `zipfile`, `threading`, `http.server`, `json`). No `pip install`, no GUI client, and no compiled C/C++ `ocgcore.dll` needed across Windows, Linux, or macOS.
 2. **Native Binary Protocol & Perspective-Normalized Duel Engine**
    - Full TCP implementation of `CLIENT_VERSION = 0x1362` (`4962`), covering 18 `CTOS` commands, 22 `STOC` packets, 89 `GameMessage` opcodes (with dialect-tolerant parsers and YGOPro2/Sibyl extensions), 23 `Query` bitmasks, and automatic `CTOS_TIME_CONFIRM` keepalive heartbeats.
-   - **Perspective Normalization**: Maps raw server seats into consistent `me` / `opponent` views regardless of going 1st or 2nd. Tracks room lobby state, LP, turns/phases, all zones (`MonsterZone` + `EMZ`, `SpellZone` + `FieldZone` + `PendulumZone`, `Hand`, `Deck`, `Grave`, `Removed`, `Extra`), Xyz `Overlay` materials, counters, equip/card targets, negation/summon-limit flags, active chains, and incremental event logs (`since_event_id`), while masking unrevealed opponent cards and preserving public knowledge (`hand_known`, `extra_faceup`).
+   - **Perspective Normalization**: Maps raw server seats into consistent `me` / `opponent` views regardless of going 1st or 2nd. Tracks room lobby state, LP, turns/phases, all zones (`MonsterZone` + `EMZ`, `SpellZone` + `FieldZone` + `PendulumZone`, `Hand`, `Deck`, `Grave`, `Removed`, `Extra`), Xyz `Overlay` materials, counters, equip/card targets, negation/summon-limit flags, active chains, incremental event logs (`since_event_id`), and **`lingering_effects`** (`PLAYER_HINT` restrictions, `CARD_HINT`/target protections like *I:P Masquerena* or *Sacred Beast* immunities, delayed End Phase triggers like *Mirrorjade*, rest-of-duel locks like *Dominus* / *Morganite*, and once-per-duel usage tracking)—so sliding-window clients never lose off-field state when pruning old snapshots.
 3. **Combinatorial Pre-Validation & Anti-`MSG_RETRY` Solvers**
    - Eliminates malformed agent responses that normally trigger server `MSG_RETRY` loops or disconnects by decoding and pre-validating all **21 interactive prompt types** plus BO3 `ChangeSide` packets locally before transmission.
    - **Built-in Solvers & RPN VM**: Pre-computes valid multi-level / minimal-overflow combinations for `SelectSum` (matching `Ocgcore` subset-minimality rules), valid `SelectTribute` sets, and declarable cards for `AnnounceCard` via a Reverse Polish Notation (`SearchCode`) bytecode evaluator—achieving **`retry_count == 0`** across live AI duel tests.
@@ -48,6 +48,7 @@
 - `ygopro_core/client.py` — Thread-safe `YgoProClient` with `CTOS_TIME_CONFIRM` heartbeat, auto-replay capture, non-destructive `surrender()`, BO3 side-deck builder, `act_batch()`, and `wait_for_prompt()`.
 - `mcp_server.py` — Standard MCP JSON-RPC 2.0 `stdio` server (18 tools; auto-detects newline JSON and `Content-Length` framing).
 - `mcp_http_bridge.py` & `pi_play_cli.py` — Optional persistent HTTP-to-stdio bridge (`127.0.0.1:19233`) and compact CLI helper for multi-turn terminal agents.
+- `integrations/pi/ygopro-mcp.ts` — Reference Pi coding-agent extension featuring **sliding-window snapshot pruning** (auto-prunes superseded duel snapshots in `context` hook, keeping only the latest full snapshot) and `YGO_COMPACT_STATE=1` default.
 - `data/` — Bundled `cards.cdb`, `strings.conf`, `lflist.conf`, `expansions/`, `replay/`, and built-in `.ydk` decks.
 
 ## 🛠️ MCP Tools
@@ -65,7 +66,7 @@
 | `ygo_wait_for_prompt` | Block with timeout until the next actionable `pending_prompt`, side-decking phase, or duel end. |
 | `ygo_act` | Pre-validate and submit an action for `pending_prompt` (also supports `{"action": "surrender"}`), optionally awaiting the next prompt. |
 | `ygo_act_batch` | Submit an ordered sequence of deterministic actions in one call; stops cleanly on opponent chain, prompt mismatch, or duel end. |
-| `ygo_configure` | Toggle client automation flags: `auto_trivial`, `auto_random_rps`, `auto_select_tp`, `auto_pass_chain`, `auto_forced_chain`, `auto_save_replay`. |
+| `ygo_configure` | Toggle client automation & payload flags: `auto_trivial`, `auto_random_rps`, `auto_select_tp`, `auto_pass_chain`, `auto_forced_chain`, `auto_save_replay`, `compact_state`. |
 | `ygo_chat` | Send UTF-16LE room/duel chat messages (or AI room commands). |
 | `ygo_surrender` | Safely surrender the current duel, wait for `.yrp` replay capture & end/side-decking, optionally save replay under a custom name or forfeit BO3 match. |
 | `ygo_list_replays` | List `.yrp` duel replays captured in the current session and saved in `data/replay/`. |
@@ -88,7 +89,11 @@
 }
 ```
 
-> Set `YGO_DATA_DIR` in `env` if you want to point to an external YGOPro / YGOPro2 installation directory instead of the bundled `./data` folder.
+> Set `YGO_DATA_DIR` in `env` if you want to point to an external YGOPro / YGOPro2 installation directory instead of the bundled `./data` folder. Set `YGO_COMPACT_STATE=1` (or call `ygo_configure({"compact_state": true})`) to strip redundant zone metadata from graveyard/removed/extra cards and trim chat history; `ygo_wait_for_prompt` also auto-tracks the latest event cursor when `since_event_id` is omitted.
+
+### 2. Pi Agent Integration (Sliding-Window Snapshot Pruning)
+
+Copy `integrations/pi/ygopro-mcp.ts` into your Pi extensions folder (`~/.pi/agent/extensions/`). It automatically prunes older `ygopro_mcp` duel snapshots before each LLM request via Pi's `context` hook—keeping **only the latest full snapshot** and collapsing stale turns into 1-line summaries to prevent context bloat and turn timeouts.
 
 ### 2. Persistent HTTP Bridge & CLI Mode (Optional)
 
