@@ -93,7 +93,7 @@
 
 ### 2. Pi Agent Integration (Sliding-Window Snapshot Pruning)
 
-Copy `integrations/pi/ygopro-mcp.ts` into your Pi extensions folder (`~/.pi/agent/extensions/`). It automatically prunes older `ygopro_mcp` duel snapshots before each LLM request via Pi's `context` hook—keeping **only the latest full snapshot** and collapsing stale turns into 1-line summaries to prevent context bloat and turn timeouts.
+Copy `integrations/pi/ygopro-mcp.ts` into your Pi extensions folder (`~/.pi/agent/extensions/`). By default it prunes older `ygopro_mcp` duel snapshots before each LLM request via Pi's `context` hook—keeping **only the latest full snapshot** and collapsing stale turns into 1-line summaries (while `duel.lingering_effects` preserves all off-field/delayed/OPD effects & turn counters). You can switch back to **full snapshot history** anytime via `/ygopro memory full` (or `/ygopro prune off`, `YGO_KEEP_ALL_SNAPSHOTS=1`, or `ygo_configure({"keep_all_snapshots": true})`) and restore latest-only mode with `/ygopro memory latest`.
 
 ### 2. Persistent HTTP Bridge & CLI Mode (Optional)
 

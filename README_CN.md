@@ -94,7 +94,7 @@
 
 ### 2. Pi Agent 集成（滑动窗口快照裁剪 / 读一个丢一个）
 
-将 `integrations/pi/ygopro-mcp.ts` 放入 Pi 扩展目录（`~/.pi/agent/extensions/`）。该扩展通过 Pi 的 `context` 钩子在每次请求模型前自动裁剪旧的 `ygopro_mcp` 盘面快照——**仅保留最新 1 份完整快照**、将更早轮次折叠为 1 行极简摘要，大幅降低 Token 消耗与长盘面推理烧绳超时风险。
+将 `integrations/pi/ygopro-mcp.ts` 放入 Pi 扩展目录（`~/.pi/agent/extensions/`）。默认开启**仅保留最新盘面模式**：通过 Pi 的 `context` 钩子在每次请求模型前将历史旧快照折叠为 1 行极简摘要（同时依赖 `duel.lingering_effects` 保留场外/延迟/自肃/决斗中1次/回合计数状态）。需要完整回溯时可随时通过 `/ygopro memory full`（或 `/ygopro prune off`、环境变量 `YGO_KEEP_ALL_SNAPSHOTS=1`、或 `ygo_configure({"keep_all_snapshots": true})`）切回**完全记住全部历史快照**，再用 `/ygopro memory latest` 切回省 Token 模式。
 
 ### 2. 终端 Agent 持久化 HTTP 桥接与 CLI 模式（可选）
 

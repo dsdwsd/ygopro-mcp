@@ -408,13 +408,17 @@ function summarizePrunedSnapshot(text: string, toolName?: unknown): string {
 
 export default function ygoproMcpExtension(pi: ExtensionAPI) {
 	const mcp = new YgoMcpStdioClient();
+	let pruneOldSnapshots = process.env.YGO_KEEP_ALL_SNAPSHOTS !== "1";
 
 	pi.on("session_shutdown", () => {
 		mcp.stop();
 	});
 
-	// Sliding-window snapshot pruning: keep only the latest ygopro_mcp duel snapshot in LLM context.
+	// Sliding-window snapshot pruning: default on (keep only the latest snapshot), toggleable to keep full history.
 	pi.on("context", (event) => {
+		if (!pruneOldSnapshots) {
+			return;
+		}
 		const messages = event.messages as Array<Record<string, unknown>>;
 		let lastSnapshotIdx = -1;
 		for (let i = messages.length - 1; i >= 0; i--) {
@@ -448,7 +452,7 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("ygopro", {
-		description: "Manage ygopro-mcp service (status | restart | stop)",
+		description: "Manage ygopro-mcp service & snapshot memory mode (status | restart | stop | memory latest|full | prune on|off)",
 		handler: async (args, ctx) => {
 			const sub = (args || "status").trim().toLowerCase();
 			if (sub === "stop") {
@@ -462,9 +466,20 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`ygopro-mcp restarted (dataDir: ${mcp.activeDataDir})`, "info");
 				return;
 			}
+			if (sub === "memory full" || sub === "prune off" || sub === "full") {
+				pruneOldSnapshots = false;
+				ctx.ui.notify("ygopro-mcp switched to FULL memory mode (keeps all historical snapshots).", "info");
+				return;
+			}
+			if (sub === "memory latest" || sub === "prune on" || sub === "latest") {
+				pruneOldSnapshots = true;
+				ctx.ui.notify("ygopro-mcp switched to LATEST snapshot mode (default; prunes older snapshots).", "info");
+				return;
+			}
 			const running = mcp.isRunning();
+			const memMode = pruneOldSnapshots ? "latest-only (default)" : "full-history";
 			ctx.ui.notify(
-				`ygopro-mcp status: ${running ? "running (stdio connected)" : "idle (auto-starts on first call)"} | dataDir: ${resolveDataDir()}`,
+				`ygopro-mcp status: ${running ? "running (stdio connected)" : "idle (auto-starts on first call)"} | memory: ${memMode} | dataDir: ${resolveDataDir()}`,
 				"info",
 			);
 		},
@@ -523,6 +538,7 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 			include_desc: Type.Optional(Type.Boolean()),
 			compact: Type.Optional(Type.Boolean()),
 			compact_state: Type.Optional(Type.Boolean()),
+			keep_all_snapshots: Type.Optional(Type.Boolean({ description: "ygo_configure memory mode: false=latest snapshot only (default), true=keep full snapshot history" })),
 			wait: Type.Optional(Type.Boolean()),
 			stop_on_opponent_chain: Type.Optional(Type.Boolean()),
 			wait_after: Type.Optional(Type.Boolean()),
@@ -629,7 +645,7 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 				}
 			}
 
-			const skipKeys = new Set(["tool", "args_json", "action_json", "actions_json", "lobby_action"]);
+			const skipKeys = new Set(["tool", "args_json", "action_json", "actions_json", "lobby_action", "keep_all_snapshots"]);
 			for (const [k, v] of Object.entries(params)) {
 				if (v === undefined || skipKeys.has(k)) continue;
 				if (k === "deck_name_or_path" || k === "replay_name_or_path" || k === "filename") {
@@ -641,6 +657,27 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 
 			if (toolName === "ygo_lobby_action" && params.lobby_action && mcpArgs.action === undefined) {
 				mcpArgs.action = params.lobby_action;
+			}
+
+			let updatedKeepAll: boolean | undefined;
+			if (params.keep_all_snapshots !== undefined) {
+				pruneOldSnapshots = !params.keep_all_snapshots;
+				updatedKeepAll = !pruneOldSnapshots;
+			} else if (typeof mcpArgs.keep_all_snapshots === "boolean") {
+				pruneOldSnapshots = !mcpArgs.keep_all_snapshots;
+				updatedKeepAll = !pruneOldSnapshots;
+				delete mcpArgs.keep_all_snapshots;
+			}
+
+			if (toolName === "ygo_configure" && updatedKeepAll !== undefined && Object.keys(mcpArgs).length === 0) {
+				return {
+					content: [{ type: "text", text: JSON.stringify({ keep_all_snapshots: updatedKeepAll }) }],
+					details: {
+						tool: toolName,
+						dataDir: mcp.activeDataDir,
+						isSnapshot: false,
+					},
+				};
 			}
 
 			onUpdate?.({
@@ -656,8 +693,19 @@ export default function ygoproMcpExtension(pi: ExtensionAPI) {
 				throw new Error(text);
 			}
 
+			let outText = text;
+			if (toolName === "ygo_configure") {
+				try {
+					const parsed = JSON.parse(text) as Record<string, unknown>;
+					parsed.keep_all_snapshots = !pruneOldSnapshots;
+					outText = JSON.stringify(parsed);
+				} catch {
+					// keep raw text
+				}
+			}
+
 			return {
-				content: [{ type: "text", text }],
+				content: [{ type: "text", text: outText }],
 				details: {
 					tool: toolName,
 					dataDir: mcp.activeDataDir,
