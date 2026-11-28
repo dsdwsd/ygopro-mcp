@@ -524,6 +524,18 @@ def test_all_prompts_and_validators():
     assert r6[57728570]["expire_turn"] == 3  # 死毒：直到下个回合的结束时
     assert r6[21208154]["expire_turn"] == 4  # 邪神 神之化身：用对方回合计算的2回合内 (Turn 2 & Turn 4)
 
+    # Final Countdown (95308449, Turn 2 -> Turn 21) & Lightforce Sword (49587034, Turn 2 -> Turn 8)
+    for cid in (95308449, 49587034):
+        cli6.state.handle_game_message(GameMessage.CHAINING, {
+            "code": cid, "chain_player": 0, "chain_loc": CardLocation.SPELL_ZONE, "chain_seq": 1, "desc": 0,
+            "gps": GPS(0, CardLocation.SPELL_ZONE, 1, 0x1),
+        })
+        cli6.state.handle_game_message(GameMessage.CHAIN_SOLVED, {"chain_index": 1})
+        cli6.state.handle_game_message(GameMessage.CHAIN_END, {})
+    r6b = {r["code"]: r for r in cli6.get_state(since_event_id=0, compact=True)["duel"]["lingering_effects"]["resolved_lingering"]}
+    assert r6b[95308449]["expire_turn"] == 21 and r6b[95308449]["duration"] == "until_total_turn_20"
+    assert r6b[49587034]["expire_turn"] == 8 and r6b[49587034]["duration"] == "counted_4_turns"
+
     # o) Sweep bundled DB across all lingering/OPD/restriction/skip/delayed categories (0 misses)
     import re as _re
     for _pat in (

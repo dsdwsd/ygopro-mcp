@@ -2174,9 +2174,9 @@ class DuelState:
         lingering_kw = re.compile(
             r"(这次决斗中|这场决斗中|本次决斗中|各自的决斗中|发动的决斗中|在决斗中.*?(?:只能|各能|1次)|once per Duel|for the rest of this Duel|rest of this Duel|"
             r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个主要阶段|这个阶段中|"
-            r"第\d+次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|下次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|"
-            r"用(?:自己|对方)回合计算的\d+(?:个)?回合内|(?:自己|对方)的\d+(?:个)?回合内|"
-            r"跳过|skip.*?(?:Phase|turn)|"
+            r"第\d+次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|第\d+回合|下次的?(?:自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)|"
+            r"用(?:自己|对方)回合计算的第?\d+(?:个)?回合|(?:自己|对方)的\d+(?:个)?回合内|"
+            r"跳过|skip.*?(?:Phase|turn)|决斗胜利|"
             r"结束阶段|准备阶段|主要阶段|战斗阶段|回合结束|下个回合|下回合|下次的自己回合|"
             r"这个回合|发动的回合|不能特殊召唤|不能通常召唤|不能召唤|不能进行|不能把|不能从|不能将|不能用|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
             r"适用|全部破坏|无效并除外|直到.*除外|受到.*?伤害|基本分|回到.*?(?:额外)?卡组|End Phase|Standby Phase|until the end|"
@@ -2264,9 +2264,10 @@ class DuelState:
         cur_turn = max(1, self.turn)
         active_phase: Optional[int] = None
         nth_match = re.search(r"第(\d+)次的?(自己|对方)?的?(?:抽卡|准备|战斗|结束|主要)?(?:阶段|回合)", full_match_text)
+        nth_total_turn_matches = re.findall(r"第(\d+)回合", full_match_text)
         skip_n_match = re.search(r"(自己|对方)?(?:的)?(?:抽卡|准备|战斗|结束|主要)?阶段跳过(\d+)次", full_match_text)
         counted_turns_match = re.search(
-            r"用(自己|对方)回合计算的(\d+)(?:个)?回合内|(自己|对方)的(\d+)(?:个)?回合内",
+            r"用(自己|对方)回合计算的第?(\d+)(?:个)?回合|(自己|对方)的(\d+)(?:个)?回合内",
             full_match_text,
         )
         if re.search(r"这次决斗中|这场决斗中|本次决斗中|发动的决斗中|for the rest of this Duel|rest of this Duel", full_match_text, re.IGNORECASE):
@@ -2298,6 +2299,11 @@ class DuelState:
             else:
                 expire_turn = cur_turn + n_cnt
             duration = f"until_nth_phase_{n_cnt}"
+        elif nth_total_turn_matches:
+            n_total = max(1, max(int(x) for x in nth_total_turn_matches))
+            # "以发动的回合为第1回合来计算的第20回合" -> cur_turn + 19
+            expire_turn = cur_turn + max(0, n_total - 1)
+            duration = f"until_total_turn_{n_total}"
         elif re.search(r"这次主要阶段|这次战斗阶段|本次主要阶段|本次战斗阶段|这个主要阶段|这个阶段中|during this Main Phase|during this Battle Phase", full_match_text, re.IGNORECASE):
             expire_turn = cur_turn
             duration = "until_phase_end"
