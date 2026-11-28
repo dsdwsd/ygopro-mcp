@@ -289,6 +289,26 @@ def test_all_prompts_and_validators():
     bridge = next(r for r in res_t10 if r["name"] == "拯救的桥梁")
     assert bridge["duration"] == "once_per_duel" and "在决斗中各能适用1次" in bridge["clause"]
 
+    # h) Sweep bundled DB across all 7 lingering/OPD/restriction categories (0 misses)
+    import re as _re
+    for _pat in (
+        r"这次决斗中|发动的决斗中",
+        r"(?:在|各自的)决斗中.*?(?:只能|各能|1次)",
+        r"下[一]?次的自己回合",
+        r"直到下个?回合",
+        r"(?:这个回合的)?结束阶段.*?(?:破坏|特殊召唤|加入手卡|除外)",
+        r"这个回合，自己(?:不是|不能|以外)",
+    ):
+        _rx = _re.compile(_pat)
+        for _card in db.cards.values():
+            if _card.desc and _rx.search(_card.desc):
+                cli3.state.lingering_records.clear()
+                _loc = CardLocation.HAND if "手卡" in _card.desc else CardLocation.MONSTER_ZONE
+                cli3.state._record_lingering_from_chain(
+                    ChainItem(chain_index=1, controller=0, location=_loc, sequence=0, code=_card.id, name=_card.name, desc="")
+                )
+                assert cli3.state.lingering_records, f"Lingering miss on {_card.id} {_card.name}"
+
     print("[PASS] All prompt decoders, validators, column warnings, banlist, compact, cursor & lingering effect checks passed!")
 
 

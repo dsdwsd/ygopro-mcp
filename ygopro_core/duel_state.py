@@ -1975,22 +1975,23 @@ class DuelState:
 
         # Extract clauses with delayed, lingering, restriction, once-per-duel, or lingering-immunity semantics
         lingering_kw = re.compile(
-            r"(这次决斗中|这场决斗中|本次决斗中|在决斗中.*?(?:只能|各能|1次)|once per Duel|for the rest of this Duel|rest of this Duel|"
+            r"(这次决斗中|这场决斗中|本次决斗中|各自的决斗中|发动的决斗中|在决斗中.*?(?:只能|各能|1次)|once per Duel|for the rest of this Duel|rest of this Duel|"
             r"结束阶段|准备阶段|主要阶段|战斗阶段|回合结束|下个回合|下回合|下次的自己回合|"
-            r"这个回合|不能把|不能从|不能将|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
+            r"这个回合|不能把|不能从|不能将|不能用|不能发动|不能攻击|不能成为|不会因|不会被|不受.*影响|"
             r"适用|全部破坏|无效并除外|直到.*除外|End Phase|Standby Phase|until the end|"
             r"next turn|next of your turns|cannot|for the rest of this turn|unaffected by)",
             re.IGNORECASE,
         )
-        opd_kw = re.compile(r"在决斗中.*?(?:只能|各能|1次)|once per Duel", re.IGNORECASE)
+        opd_kw = re.compile(r"(?:在|各自的)决斗中.*?(?:只能|各能|1次)|once per Duel", re.IGNORECASE)
+        hopt_only_re = re.compile(r"^(?:这个卡名|「[^」]+」)的?(?:卡|[^。]*?效果)?1回合(?:各)?只能(?:使用|发动|适用)1次[。]?$")
         # Split into paragraphs first so "这次决斗中，以下效果各适用。\n●...\n●..." stays grouped
         paragraphs = [p.strip() for p in re.split(r"[\r\n]+", desc) if p.strip()]
         matched: list[str] = []
         i = 0
         while i < len(paragraphs):
             para = paragraphs[i]
-            # Collect contiguous bullet lines (● ...) belonging to a lingering/duel-long header
-            if lingering_kw.search(para) and not re.fullmatch(r"这个卡名.*1回合.*(?:使用|发动|适用)1次[^。]*。?", para):
+            is_hopt_only = ("决斗中" not in para and "duel" not in para.lower()) and bool(hopt_only_re.match(para))
+            if lingering_kw.search(para) and not is_hopt_only:
                 if i + 1 < len(paragraphs) and paragraphs[i + 1].lstrip().startswith("●"):
                     group = [para]
                     j = i + 1
@@ -2005,7 +2006,7 @@ class DuelState:
                 kept_sents: list[str] = []
                 for s in sents:
                     if lingering_kw.search(s):
-                        if re.fullmatch(r"这个卡名.*1回合.*(?:使用|发动|适用)1次", s) and not opd_kw.search(s):
+                        if ("决斗中" not in s and "duel" not in s.lower()) and hopt_only_re.match(s):
                             continue
                         # If a restriction explicitly requires activating from Hand (e.g. 圣王的粉碎 / 灵王的波动), skip when Set on field
                         if (
@@ -2026,7 +2027,7 @@ class DuelState:
 
         full_match_text = summary_clause
         cur_turn = max(1, self.turn)
-        if re.search(r"这次决斗中|这场决斗中|本次决斗中|for the rest of this Duel|rest of this Duel", full_match_text, re.IGNORECASE):
+        if re.search(r"这次决斗中|这场决斗中|本次决斗中|发动的决斗中|for the rest of this Duel|rest of this Duel", full_match_text, re.IGNORECASE):
             expire_turn = 999999
             duration = "rest_of_duel"
         elif opd_kw.search(full_match_text):
