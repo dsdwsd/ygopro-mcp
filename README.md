@@ -13,6 +13,10 @@
 
 **`ygopro-mcp`** 是一个**纯 Python 3 标准库实现**的 YGOPro / YGOPro2 底层二进制协议客户端、全量决斗状态机引擎与 MCP（Model Context Protocol）服务端，专为大语言模型（LLM）与 AI Agent 打造。**零第三方 `pip` 依赖**，无需安装 Unity、`.NET` 运行时或编译本地 `ocgcore.dll`，开箱即可连接主流 YGOPro 服务器（如 233 服、MyCard 等兼容服）进行单局、AI 练习及完整 BO3 比赛对局。
 
+> [!WARNING]
+> **重要提醒：此项目会剧烈消耗 LLM 额度，请在额度充足的情况下谨慎使用！**  
+> 单局游戏王对局往往涉及数十至上百轮盘面状态快照、卡面效果检索与连锁时点决策，上下文体积大且调用极其频繁，Token 消耗速度极快。
+
 ### ✨ 项目特色
 
 1. **纯 Python 3 标准库・真正零外部依赖**
@@ -115,6 +119,10 @@ python test_bo3_match.py
 ## English
 
 **`ygopro-mcp`** is a self-contained, **pure Python 3 stdlib** YGOPro / YGOPro2 binary protocol client, perspective-normalized duel state engine, and MCP (`stdio` + optional HTTP bridge) server built for LLM agents. It requires **zero third-party `pip` packages**, zero Unity / `.NET` runtime, and no native `ocgcore.dll`—ready out of the box for single duels, AI practice, and full BO3 tournament matches on YGOPro-compatible servers.
+
+> [!WARNING]
+> **Important Warning: Heavy LLM Token / Quota Consumption!**  
+> A single Yu-Gi-Oh! duel typically requires dozens to hundreds of board-state snapshots, card effect lookups, and chain-window decisions, resulting in rapid and heavy token usage. **Please use with caution and ensure you have sufficient LLM quota before starting a duel.**
 
 ### ✨ Project Highlights
 
