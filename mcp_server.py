@@ -1,0 +1,479 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+# Ensure UTF-8 stdio
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ygopro_core import CardDatabase, YgoProClient
+
+_BUNDLED_DATA = Path(__file__).resolve().parent / "data"
+if os.environ.get("YGO_DATA_DIR"):
+    DEFAULT_YGO_DIR = os.environ["YGO_DATA_DIR"]
+else:
+    DEFAULT_YGO_DIR = str(_BUNDLED_DATA)
+
+
+class YgoMcpServer:
+    def __init__(self, data_dir: str = DEFAULT_YGO_DIR):
+        self.data_dir = Path(data_dir)
+        self.db = CardDatabase(self.data_dir)
+        self.db.load()
+        self.client = YgoProClient(self.db)
+
+    def tool_definitions(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": "ygo_list_decks",
+                "description": "List available .ydk decks in the YGOPro deck directory, or inspect a specific deck's cards.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "deck_name": {
+                            "type": "string",
+                            "description": "Optional deck name or .ydk path to inspect card list.",
+                        }
+                    },
+                },
+            },
+            {
+                "name": "ygo_check_deck",
+                "description": "Validate a .ydk deck or raw deck_dict against lflist.conf banlists and standard deck size rules (Main 40-60, Extra <=15, Side <=15).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "deck_name_or_path": {"type": "string", "description": "Deck stem name in deck/ or full .ydk path."},
+                        "deck_dict": {
+                            "type": "object",
+                            "properties": {
+                                "main": {"type": "array", "items": {"type": "integer"}},
+                                "extra": {"type": "array", "items": {"type": "integer"}},
+                                "side": {"type": "array", "items": {"type": "integer"}},
+                            },
+                        },
+                        "banlist": {"type": "string", "description": "Optional banlist name/substring from lflist.conf (defaults to latest/first banlist)."},
+                    },
+                },
+            },
+            {
+                "name": "ygo_search_cards",
+                "description": "Search cards.cdb + expansions by name/text/id/type/attribute/race/level, or filter by AnnounceCard opcodes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Card name, ID, setname, or effect text substring."},
+                        "card_type": {"type": "string", "description": "Filter type e.g. Monster, Spell, Trap, Synchro, Xyz, Link, Tuner."},
+                        "attribute": {"type": "string", "description": "Filter attribute e.g. LIGHT, DARK, FIRE, WATER, EARTH, WIND."},
+                        "race": {"type": "string", "description": "Filter monster type e.g. Dragon, Spellcaster, Warrior, Cyberse."},
+                        "level": {"type": "integer", "description": "Filter level/rank/link rating."},
+                        "opcodes": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "description": "Optional AnnounceCard RPN opcodes to filter legal declarable cards.",
+                        },
+                        "limit": {"type": "integer", "default": 20},
+                    },
+                },
+            },
+            {
+                "name": "ygo_connect",
+                "description": (
+                    "Connect to a YGOPro server (e.g. s1.ygo233.com:233, password 'ai' for official AI bot or room password for human). "
+                    "Uploads deck, optionally readies/starts, and waits for the first interactive prompt."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string", "default": "s1.ygo233.com"},
+                        "port": {"type": "integer", "default": 233},
+                        "player_name": {"type": "string", "default": "PiAgent"},
+                        "password": {"type": "string", "default": ""},
+                        "deck_name_or_path": {"type": "string", "description": "Deck stem name in deck/ or full .ydk path."},
+                        "deck_dict": {
+                            "type": "object",
+                            "properties": {
+                                "main": {"type": "array", "items": {"type": "integer"}},
+                                "extra": {"type": "array", "items": {"type": "integer"}},
+                                "side": {"type": "array", "items": {"type": "integer"}},
+                            },
+                            "description": "Optional raw card ID lists instead of .ydk file.",
+                        },
+                        "auto_ready": {"type": "boolean", "default": True},
+                        "auto_start": {"type": "boolean", "default": True},
+                        "wait_for_duel": {"type": "boolean", "default": True},
+                        "timeout_sec": {"type": "number", "default": 15.0},
+                    },
+                    "required": ["host"],
+                },
+            },
+            {
+                "name": "ygo_lobby_action",
+                "description": "Perform room/lobby or side-decking actions: ready, not_ready, to_duelist, to_observer, start, kick, update_deck.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["ready", "not_ready", "to_duelist", "to_observer", "start", "kick", "update_deck"],
+                        },
+                        "deck_name_or_path": {"type": "string"},
+                        "deck_dict": {
+                            "type": "object",
+                            "properties": {
+                                "main": {"type": "array", "items": {"type": "integer"}},
+                                "extra": {"type": "array", "items": {"type": "integer"}},
+                                "side": {"type": "array", "items": {"type": "integer"}},
+                            },
+                        },
+                        "kick_slot": {"type": "integer"},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "ygo_get_state",
+                "description": "Get full current room + duel state (LP, turn, phase, hand, both fields, graves, banished, extra, chains, events, pending_prompt).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "since_event_id": {"type": "integer", "default": 0},
+                        "include_desc": {"type": "boolean", "default": False, "description": "Include full card effect text on every zone card."},
+                    },
+                },
+            },
+            {
+                "name": "ygo_wait_for_prompt",
+                "description": "Wait until an interactive prompt arrives, duel ends, side-decking begins, or timeout expires.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_sec": {"type": "number", "default": 30.0},
+                        "since_event_id": {"type": "integer", "default": 0},
+                    },
+                },
+            },
+            {
+                "name": "ygo_act",
+                "description": (
+                    "Submit a validated response to the current pending_prompt. "
+                    "Examples: SelectHand {choice:2}, SelectTp {go_first:true}, "
+                    "SelectIdleCmd {action:'summon', index:0} or {action:'battle_phase'} or {action:'end_phase'}, "
+                    "SelectBattleCmd {action:'attack', index:0} or {action:'main2'}, "
+                    "SelectChain {index:0} or {pass_chain:true}, "
+                    "SelectCard {indices:[0]} or {cancel:true}, SelectUnselect {index:0} or {finish:true}, "
+                    "SelectPlace {zone_indices:[0]}, SelectSum {indices:[0,1]}, SelectTribute {indices:[0]}, "
+                    "SelectEffectYn/SelectYesNo {yes:true}, SelectOption {index:0}, SelectPosition {position:1}, "
+                    "SelectCounter {counts:[1,0]}, SortCard/SortChain {order:[0,1]}, "
+                    "AnnounceCard {card_id:14558127}, AnnounceRace {races:['Dragon']}, AnnounceAttrib {attributes:['LIGHT']}, AnnounceNumber {index:0}, "
+                    "ChangeSide {keep_deck:true} or {swaps:[{out_id|out_name, in_id|in_name, count?:1}]} or {swap_out:[...], swap_in:[...]}."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "object", "description": "Action payload matching pending_prompt instructions."},
+                        "wait": {"type": "boolean", "default": True, "description": "Wait for the next prompt or duel end after acting."},
+                        "timeout_sec": {"type": "number", "default": 30.0},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "ygo_act_batch",
+                "description": (
+                    "Execute a sequence of deterministic prompt responses in a single call to minimize round-trip latency and prevent turn timeouts "
+                    "(e.g. SelectPlace -> SelectPosition -> SelectYesNo -> SelectCard -> BattlePhase -> Attack). "
+                    "Stops cleanly and returns the current state if an unexpected prompt or opponent chain appears."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "actions": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": "Ordered list of action payloads matching expected sequential prompts.",
+                        },
+                        "stop_on_opponent_chain": {"type": "boolean", "default": True},
+                        "wait_after": {"type": "boolean", "default": True},
+                        "step_timeout_sec": {"type": "number", "default": 15.0},
+                    },
+                    "required": ["actions"],
+                },
+            },
+            {
+                "name": "ygo_configure",
+                "description": (
+                    "Configure helper automation flags: auto_trivial (auto-pick 1-choice option/position), "
+                    "auto_random_rps (default true: random Rock-Paper-Scissors), auto_select_tp (default false: let agent choose turn order), "
+                    "auto_pass_chain, auto_forced_chain."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "auto_trivial": {"type": "boolean"},
+                        "auto_random_rps": {"type": "boolean"},
+                        "auto_select_tp": {"type": "boolean"},
+                        "auto_rps": {"type": "boolean"},
+                        "auto_pass_chain": {"type": "boolean"},
+                        "auto_forced_chain": {"type": "boolean"},
+                    },
+                },
+            },
+            {
+                "name": "ygo_chat",
+                "description": "Send a chat message in the room/duel.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            },
+            {
+                "name": "ygo_surrender",
+                "description": "Surrender the current duel and optionally wait for side-decking or duel end.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "wait": {"type": "boolean", "default": True},
+                        "timeout_sec": {"type": "number", "default": 15.0},
+                    },
+                },
+            },
+            {
+                "name": "ygo_disconnect",
+                "description": "Disconnect cleanly from the YGOPro server.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+        ]
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> Any:
+        if name == "ygo_list_decks":
+            deck_name = args.get("deck_name")
+            if deck_name:
+                d = self.db.load_deck(deck_name)
+                return {
+                    "path": d["path"],
+                    "main_count": len(d["main"]),
+                    "extra_count": len(d["extra"]),
+                    "side_count": len(d["side"]),
+                    "main": [self.db.get_card(cid).to_summary() for cid in d["main"]],
+                    "extra": [self.db.get_card(cid).to_summary() for cid in d["extra"]],
+                    "side": [self.db.get_card(cid).to_summary() for cid in d["side"]],
+                }
+            return {"deck_dir": str(self.data_dir / "deck"), "decks": self.db.list_decks(), "banlists": self.db.list_banlists()}
+
+        if name == "ygo_check_deck":
+            return self.db.check_deck(
+                deck_name_or_path=args.get("deck_name_or_path"),
+                deck_dict=args.get("deck_dict"),
+                banlist=args.get("banlist"),
+            )
+
+        if name == "ygo_search_cards":
+            opcodes = args.get("opcodes")
+            limit = int(args.get("limit", 20))
+            if opcodes is not None:
+                cards = self.db.filter_declarable(opcodes, query=args.get("query", ""), limit=limit)
+            else:
+                cards = self.db.search_cards(
+                    query=args.get("query", ""),
+                    card_type=args.get("card_type"),
+                    attribute=args.get("attribute"),
+                    race=args.get("race"),
+                    level=args.get("level"),
+                    limit=limit,
+                )
+            return {"count": len(cards), "cards": [c.to_summary(include_desc=True) for c in cards]}
+
+        if name == "ygo_connect":
+            timeout = float(args.get("timeout_sec", 15.0))
+            snap = self.client.connect(
+                host=args.get("host", "s1.ygo233.com"),
+                port=int(args.get("port", 233)),
+                player_name=args.get("player_name", "PiAgent"),
+                password=args.get("password", ""),
+                deck_name_or_path=args.get("deck_name_or_path"),
+                deck_dict=args.get("deck_dict"),
+                auto_ready=bool(args.get("auto_ready", True)),
+                auto_start=bool(args.get("auto_start", True)),
+                timeout_sec=min(timeout, 30.0),
+            )
+            if args.get("wait_for_duel", True) and not snap.get("pending_prompt") and not snap.get("last_error"):
+                if snap["stage"] in ("lobby", "rps", "select_tp", "dueling"):
+                    snap = self.client.wait_for_prompt(timeout_sec=timeout, since_event_id=0)
+            return snap
+
+        if name == "ygo_lobby_action":
+            return self.client.lobby_action(
+                action=args["action"],
+                deck_name_or_path=args.get("deck_name_or_path"),
+                deck_dict=args.get("deck_dict"),
+                kick_slot=args.get("kick_slot"),
+            )
+
+        if name == "ygo_get_state":
+            with self.client._cond:
+                return self.client.state.snapshot(
+                    since_event_id=int(args.get("since_event_id", 0)),
+                    include_desc=bool(args.get("include_desc", False)),
+                )
+
+        if name == "ygo_wait_for_prompt":
+            return self.client.wait_for_prompt(
+                timeout_sec=float(args.get("timeout_sec", 30.0)),
+                since_event_id=int(args.get("since_event_id", 0)),
+            )
+
+        if name == "ygo_act":
+            return self.client.act(
+                action=args["action"],
+                wait=bool(args.get("wait", True)),
+                timeout_sec=float(args.get("timeout_sec", 30.0)),
+            )
+
+        if name == "ygo_act_batch":
+            return self.client.act_batch(
+                actions=args["actions"],
+                stop_on_opponent_chain=bool(args.get("stop_on_opponent_chain", True)),
+                wait_after=bool(args.get("wait_after", True)),
+                step_timeout_sec=float(args.get("step_timeout_sec", 15.0)),
+            )
+
+        if name == "ygo_configure":
+            return self.client.configure(
+                auto_trivial=args.get("auto_trivial"),
+                auto_random_rps=args.get("auto_random_rps"),
+                auto_select_tp=args.get("auto_select_tp"),
+                auto_rps=args.get("auto_rps"),
+                auto_pass_chain=args.get("auto_pass_chain"),
+                auto_forced_chain=args.get("auto_forced_chain"),
+            )
+
+        if name == "ygo_chat":
+            self.client.send_chat(str(args["text"]))
+            return {"ok": True}
+
+        if name == "ygo_surrender":
+            return self.client.surrender(
+                wait=bool(args.get("wait", True)),
+                timeout_sec=float(args.get("timeout_sec", 15.0)),
+            )
+
+        if name == "ygo_disconnect":
+            self.client.disconnect()
+            return {"ok": True}
+
+        raise ValueError(f"Unknown tool: {name}")
+
+    def handle_jsonrpc(self, req: dict[str, Any]) -> Optional[dict[str, Any]]:
+        req_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+
+        if method == "notifications/initialized":
+            return None
+
+        if req_id is None:
+            return None
+
+        try:
+            if method == "initialize":
+                proto = params.get("protocolVersion", "2024-11-05")
+                result = {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "ygopro2-mcp", "version": "1.0.0"},
+                }
+                return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+            if method == "tools/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.tool_definitions()}}
+
+            if method == "tools/call":
+                tname = params.get("name", "")
+                targs = params.get("arguments") or {}
+                try:
+                    data = self.call_tool(tname, targs)
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                            "isError": False,
+                        },
+                    }
+                except Exception as exc:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": f"Error: {exc}"}],
+                            "isError": True,
+                        },
+                    }
+
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": str(exc)},
+            }
+
+
+def run_stdio_server() -> None:
+    server = YgoMcpServer()
+    use_content_length = False
+
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if stripped.lower().startswith("content-length:"):
+            use_content_length = True
+            length = int(stripped.split(":", 1)[1].strip())
+            while True:
+                hdr = sys.stdin.readline()
+                if not hdr or hdr.strip() == "":
+                    break
+            body = sys.stdin.read(length)
+            if not body:
+                break
+            req = json.loads(body)
+        else:
+            req = json.loads(stripped)
+
+        resp = server.handle_jsonrpc(req)
+        if resp is not None:
+            payload = json.dumps(resp, ensure_ascii=False)
+            if use_content_length:
+                raw = payload.encode("utf-8")
+                sys.stdout.write(f"Content-Length: {len(raw)}\r\n\r\n{payload}")
+            else:
+                sys.stdout.write(payload + "\n")
+            sys.stdout.flush()
+
+    server.client.disconnect()
+
+
+if __name__ == "__main__":
+    run_stdio_server()
