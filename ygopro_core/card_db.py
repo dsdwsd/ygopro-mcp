@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import tempfile
 import zipfile
@@ -529,6 +530,35 @@ class CardDatabase:
                 except ValueError:
                     continue
         return {"main": main, "extra": extra, "side": side, "path": str(p)}
+
+    def save_deck(
+        self,
+        deck_name_or_path: str,
+        main: list[int],
+        extra: list[int],
+        side: Optional[list[int]] = None,
+        created_by: str = "ygopro-mcp",
+    ) -> str:
+        raw = str(deck_name_or_path).strip()
+        if not raw:
+            raise ValueError("deck_name_or_path must not be empty.")
+        cand = Path(raw)
+        if cand.is_absolute() or "/" in raw or "\\" in raw:
+            out_path = cand if cand.suffix.lower() == ".ydk" else cand.with_suffix(".ydk")
+        else:
+            stem = raw[:-4] if raw.lower().endswith(".ydk") else raw
+            safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem).strip(" ._") or "deck"
+            out_path = self.base_dir / "deck" / f"{safe_stem}.ydk"
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f"#created by {created_by}", "#main"]
+        lines.extend(str(int(cid)) for cid in main)
+        lines.append("#extra")
+        lines.extend(str(int(cid)) for cid in extra)
+        lines.append("!side")
+        lines.extend(str(int(cid)) for cid in (side or []))
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return str(out_path.resolve())
 
     def list_banlists(self) -> list[str]:
         return list(self.banlist_names)

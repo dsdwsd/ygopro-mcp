@@ -14,7 +14,13 @@ if hasattr(sys.stdout, "reconfigure"):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ygopro_core import CardDatabase, YgoProClient
+from ygopro_core import (
+    CardDatabase,
+    YgoProClient,
+    fetch_archetype_decks,
+    fetch_top_archetypes,
+    import_popular_tournament_deck,
+)
 
 _BUNDLED_DATA = Path(__file__).resolve().parent / "data"
 if os.environ.get("YGO_DATA_DIR"):
@@ -224,6 +230,7 @@ class YgoMcpServer:
                         "auto_rps": {"type": "boolean"},
                         "auto_pass_chain": {"type": "boolean"},
                         "auto_forced_chain": {"type": "boolean"},
+                        "auto_save_replay": {"type": "boolean"},
                     },
                 },
             },
@@ -238,11 +245,86 @@ class YgoMcpServer:
             },
             {
                 "name": "ygo_surrender",
-                "description": "Surrender the current duel and optionally wait for side-decking or duel end.",
+                "description": "Surrender the current duel (preserving prompt if server rejects surrender), capture .yrp replay, and optionally forfeit BO3 match or save replay under a custom name.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "wait": {"type": "boolean", "default": True},
+                        "timeout_sec": {"type": "number", "default": 15.0},
+                        "save_replay_name": {"type": "string", "description": "Optional custom .yrp filename to save in data/replay/."},
+                        "forfeit_match": {"type": "boolean", "default": False, "description": "If true in a BO3 Match, also disconnect after surrendering to forfeit remaining games."},
+                    },
+                },
+            },
+            {
+                "name": "ygo_list_replays",
+                "description": "List .yrp duel replays captured in the current session and saved in data/replay/.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer", "default": 30},
+                    },
+                },
+            },
+            {
+                "name": "ygo_parse_replay",
+                "description": "Decompress and parse a YGOPro .yrp (yrp1/yrp2) replay file: inspect header, rules, players, full Main/Extra decks of all players, response count, and optionally export a player's deck to .ydk.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "replay_name_or_path": {"type": "string", "description": "Replay filename in data/replay/ (e.g. '_LastReplay.yrp') or file path."},
+                        "include_responses": {"type": "boolean", "default": False},
+                        "include_card_desc": {"type": "boolean", "default": False},
+                        "export_deck_player": {"type": "integer", "description": "Optional player index (0 or 1) whose deck should be exported as a .ydk file."},
+                        "save_deck_name": {"type": "string", "description": "Optional .ydk deck name when export_deck_player is set."},
+                    },
+                    "required": ["replay_name_or_path"],
+                },
+            },
+            {
+                "name": "ygo_save_replay",
+                "description": "Save a captured duel replay from the current session to data/replay/<filename>.yrp.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "filename": {"type": "string", "description": "Target .yrp filename (optional; auto-named with timestamp & players if omitted)."},
+                        "game_index": {"type": "integer", "default": -1, "description": "Session replay index (-1 for latest game)."},
+                    },
+                },
+            },
+            {
+                "name": "ygo_top_archetypes",
+                "description": "Fetch tournament meta top archetypes tier list (or tournament topping decklists for a specific archetype) from https://ygoprodeck.com/tournaments/top-archetypes/.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "archetype": {"type": "string", "description": "Optional archetype name (e.g. 'Maliss', 'Snake-Eye', 'Blue-Eyes'). Omit to list top archetypes ranking; set to list tournament decks for that archetype."},
+                        "format": {"type": "string", "default": "TCG", "description": "TCG, OCG, OCG-AE, OCG-CN, Master Duel, Genesys, World Championship."},
+                        "placement": {"type": "string", "default": "All", "description": "All, Winner, Runner-Up, Top 4, Top 8."},
+                        "tier": {"type": "string", "default": "auto", "description": "auto, NA (Tier 2+), 3! (Premier), 2!, 1-3 (Casual+)."},
+                        "timeframe": {"type": "string", "default": "Format", "description": "Format, Banlist, 1week, 2week, 1month, 3month, 6month, 12month, all, or YYYY-MM-DD."},
+                        "only_with_decklist": {"type": "boolean", "default": True},
+                        "limit": {"type": "integer", "default": 25},
+                        "timeout_sec": {"type": "number", "default": 15.0},
+                    },
+                },
+            },
+            {
+                "name": "ygo_import_online_deck",
+                "description": "Download a popular tournament deck from ygoprodeck.com (by deck URL/slug, or auto-picking a top tournament deck for an archetype/format) and save it as a local .ydk deck.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "deck_url_or_slug": {"type": "string", "description": "YGOPRODeck URL or slug (e.g. 'ignister-maliss-746176'). If omitted, picks from top tournament decks."},
+                        "archetype": {"type": "string", "description": "Archetype name when auto-picking from tournament top archetypes (omit to pick #1 meta archetype)."},
+                        "format": {"type": "string", "default": "TCG"},
+                        "placement": {"type": "string", "default": "All"},
+                        "tier": {"type": "string", "default": "auto"},
+                        "timeframe": {"type": "string", "default": "Format"},
+                        "deck_index": {"type": "integer", "default": 0, "description": "0-based index among matching tournament decklists."},
+                        "save_deck_name": {"type": "string", "description": "Custom local .ydk deck name to save under data/deck/."},
+                        "save_to_local": {"type": "boolean", "default": True},
+                        "check_banlist": {"type": "string", "description": "Optional banlist name (e.g. '2026.10') to validate the imported deck against."},
                         "timeout_sec": {"type": "number", "default": 15.0},
                     },
                 },
@@ -355,6 +437,7 @@ class YgoMcpServer:
                 auto_rps=args.get("auto_rps"),
                 auto_pass_chain=args.get("auto_pass_chain"),
                 auto_forced_chain=args.get("auto_forced_chain"),
+                auto_save_replay=args.get("auto_save_replay"),
             )
 
         if name == "ygo_chat":
@@ -364,6 +447,64 @@ class YgoMcpServer:
         if name == "ygo_surrender":
             return self.client.surrender(
                 wait=bool(args.get("wait", True)),
+                timeout_sec=float(args.get("timeout_sec", 15.0)),
+                save_replay_name=args.get("save_replay_name"),
+                forfeit_match=bool(args.get("forfeit_match", False)),
+            )
+
+        if name == "ygo_list_replays":
+            return self.client.list_replays(limit=int(args.get("limit", 30)))
+
+        if name == "ygo_parse_replay":
+            return self.client.parse_replay(
+                replay_name_or_path=str(args["replay_name_or_path"]),
+                include_responses=bool(args.get("include_responses", False)),
+                include_card_desc=bool(args.get("include_card_desc", False)),
+                export_deck_player=args.get("export_deck_player"),
+                save_deck_name=args.get("save_deck_name"),
+            )
+
+        if name == "ygo_save_replay":
+            return self.client.save_replay(
+                filename=args.get("filename"),
+                game_index=int(args.get("game_index", -1)),
+            )
+
+        if name == "ygo_top_archetypes":
+            arch = args.get("archetype")
+            if arch:
+                return fetch_archetype_decks(
+                    archetype=str(arch),
+                    format=str(args.get("format", "TCG")),
+                    placement=str(args.get("placement", "All")),
+                    tier=str(args.get("tier", "auto")),
+                    timeframe=str(args.get("timeframe", "Format")),
+                    only_with_decklist=bool(args.get("only_with_decklist", True)),
+                    limit=int(args.get("limit", 25)),
+                    timeout_sec=float(args.get("timeout_sec", 15.0)),
+                )
+            return fetch_top_archetypes(
+                format=str(args.get("format", "TCG")),
+                placement=str(args.get("placement", "All")),
+                tier=str(args.get("tier", "auto")),
+                timeframe=str(args.get("timeframe", "Format")),
+                limit=int(args.get("limit", 25)),
+                timeout_sec=float(args.get("timeout_sec", 15.0)),
+            )
+
+        if name == "ygo_import_online_deck":
+            return import_popular_tournament_deck(
+                db=self.db,
+                deck_url_or_slug=args.get("deck_url_or_slug"),
+                archetype=args.get("archetype"),
+                format=str(args.get("format", "TCG")),
+                placement=str(args.get("placement", "All")),
+                tier=str(args.get("tier", "auto")),
+                timeframe=str(args.get("timeframe", "Format")),
+                deck_index=int(args.get("deck_index", 0)),
+                save_deck_name=args.get("save_deck_name"),
+                save_to_local=bool(args.get("save_to_local", True)),
+                check_banlist=args.get("check_banlist"),
                 timeout_sec=float(args.get("timeout_sec", 15.0)),
             )
 

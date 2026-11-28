@@ -5,6 +5,7 @@ import socket
 import struct
 import threading
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from .card_db import CardDatabase
@@ -25,6 +26,7 @@ from .protocol import (
     parse_stoc_packet,
     read_packet_from_socket,
 )
+from .replay import list_yrp_files, parse_yrp_bytes, parse_yrp_file, save_yrp_bytes
 
 
 class YgoProClient:
@@ -46,10 +48,16 @@ class YgoProClient:
         self.auto_pass_chain = False
         self.auto_forced_chain = False
         self.auto_start = True
+        self.auto_save_replay = True
 
         self.current_deck: Optional[dict[str, list[int]]] = None
+        self._raw_replays: list[bytes] = []
         self._self_ready = False
         self._start_sent = False
+
+    @property
+    def replay_dir(self) -> Path:
+        return self.db.base_dir / "replay"
 
     def configure(
         self,
@@ -59,6 +67,7 @@ class YgoProClient:
         auto_rps: Optional[bool] = None,
         auto_pass_chain: Optional[bool] = None,
         auto_forced_chain: Optional[bool] = None,
+        auto_save_replay: Optional[bool] = None,
     ) -> dict[str, bool]:
         with self._cond:
             if auto_trivial is not None:
@@ -74,12 +83,15 @@ class YgoProClient:
                 self.auto_pass_chain = bool(auto_pass_chain)
             if auto_forced_chain is not None:
                 self.auto_forced_chain = bool(auto_forced_chain)
+            if auto_save_replay is not None:
+                self.auto_save_replay = bool(auto_save_replay)
             return {
                 "auto_trivial": self.auto_trivial,
                 "auto_random_rps": self.auto_random_rps,
                 "auto_select_tp": self.auto_select_tp,
                 "auto_pass_chain": self.auto_pass_chain,
                 "auto_forced_chain": self.auto_forced_chain,
+                "auto_save_replay": self.auto_save_replay,
             }
 
     def _send_raw(self, data: bytes) -> None:
@@ -123,6 +135,7 @@ class YgoProClient:
     ) -> dict[str, Any]:
         self.disconnect()
         self.state.reset_all()
+        self._raw_replays.clear()
         self._stop_flag = False
         self._self_ready = False
         self._start_sent = False
@@ -242,16 +255,165 @@ class YgoProClient:
     def send_chat(self, text: str) -> None:
         self._send_raw(build_ctos_chat(text))
 
-    def surrender(self, wait: bool = False, timeout_sec: float = 15.0) -> dict[str, Any]:
+    def surrender(
+        self,
+        wait: bool = True,
+        timeout_sec: float = 15.0,
+        save_replay_name: Optional[str] = None,
+        forfeit_match: bool = False,
+    ) -> dict[str, Any]:
         with self._cond:
             since_id = self.state._event_seq
-            self.state.pending_prompt = None
-            self.state.add_event("surrender", "Surrendered current duel")
+            if not self.state.connected or self._sock is None:
+                raise ConnectionError("Not connected to any YGOPro server.")
+            if self.state.stage == "side_decking" and forfeit_match:
+                self.state.add_event("surrender", "Forfeiting BO3 match during side-decking")
+                need_disconnect_only = True
+            elif self.state.stage in ("lobby", "ended", "disconnected"):
+                raise ValueError(f"Cannot surrender while in stage '{self.state.stage}'.")
+            else:
+                need_disconnect_only = False
+                prev_games = len(self.state.match_score["game_results"])
+                prev_replays = len(self._raw_replays)
+                self.state.add_event("surrender", f"Sent surrender request (turn={self.state.turn})")
+
+        if need_disconnect_only:
+            self.disconnect()
+            with self._cond:
+                snap = self.state.snapshot(since_event_id=since_id)
+            snap["surrendered"] = True
+            snap["match_forfeited"] = True
+            return snap
+
         self._send_raw(build_ctos_simple(CtosMessage.SURRENDER))
+
+        surrendered = False
         if wait:
-            return self.wait_for_prompt(timeout_sec=timeout_sec, since_event_id=since_id)
+            deadline = time.monotonic() + max(0.2, min(float(timeout_sec), 60.0))
+            with self._cond:
+                while True:
+                    game_ended = len(self.state.match_score["game_results"]) > prev_games
+                    stage_done = self.state.stage in ("ended", "side_decking", "disconnected") or not self.state.connected
+                    if stage_done:
+                        surrendered = game_ended or self.state.stage in ("ended", "side_decking")
+                        break
+                    if game_ended:
+                        # Wait briefly for STOC_REPLAY and STOC_DUEL_END / STOC_CHANGE_SIDE right after MSG_WIN
+                        grace_end = min(deadline, time.monotonic() + 1.0)
+                        while self.state.stage == "dueling" and len(self._raw_replays) == prev_replays:
+                            rem_g = grace_end - time.monotonic()
+                            if rem_g <= 0:
+                                break
+                            self._cond.wait(timeout=rem_g)
+                        surrendered = True
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cond.wait(timeout=rem)
+
+        saved_custom_path: Optional[str] = None
+        if surrendered and save_replay_name and self._raw_replays:
+            p = save_yrp_bytes(
+                self._raw_replays[-1],
+                replay_dir=self.replay_dir,
+                filename=save_replay_name,
+                update_last_replay=False,
+            )
+            saved_custom_path = str(p.resolve())
+
+        if forfeit_match and self.state.room_mode == 1 and self.state.stage not in ("ended", "disconnected"):
+            self.disconnect()
+
         with self._cond:
-            return self.state.snapshot(since_event_id=since_id)
+            if surrendered and self.state.stage == "ended":
+                self.state.pending_prompt = None
+            snap = self.state.snapshot(since_event_id=since_id)
+
+        snap["surrendered"] = surrendered
+        if forfeit_match:
+            snap["match_forfeited"] = True
+        if saved_custom_path:
+            snap["saved_replay_path"] = saved_custom_path
+        return snap
+
+    def save_replay(self, filename: Optional[str] = None, game_index: int = -1) -> dict[str, Any]:
+        with self._cond:
+            if not self._raw_replays:
+                raise ValueError("No replay captured in the current session yet.")
+            idx = game_index if game_index >= 0 else len(self._raw_replays) + game_index
+            if idx < 0 or idx >= len(self._raw_replays):
+                raise ValueError(f"Invalid replay game_index {game_index} (available: {len(self._raw_replays)}).")
+            raw = self._raw_replays[idx]
+            meta = self.state.replays[idx] if idx < len(self.state.replays) else None
+
+        players = meta.get("players") if meta else None
+        gnum = meta.get("game_number", idx + 1) if meta else (idx + 1)
+        out_path = save_yrp_bytes(
+            raw,
+            replay_dir=self.replay_dir,
+            filename=filename,
+            players=players,
+            game_number=gnum,
+            update_last_replay=True,
+        )
+        parsed = parse_yrp_bytes(raw, db=self.db, include_responses=False)
+        return {
+            "saved_path": str(out_path.resolve()),
+            "filename": out_path.name,
+            "size_bytes": len(raw),
+            "format": parsed["header"]["format"],
+            "players": parsed["players"],
+            "response_count": parsed["response_count"],
+        }
+
+    def list_replays(self, limit: int = 30) -> dict[str, Any]:
+        with self._cond:
+            session_replays = list(self.state.replays)
+        files = list_yrp_files(self.replay_dir, db=self.db, limit=limit)
+        return {
+            "replay_dir": str(self.replay_dir.resolve()),
+            "session_replay_count": len(session_replays),
+            "session_replays": session_replays,
+            "saved_files_count": len(files),
+            "saved_files": files,
+        }
+
+    def parse_replay(
+        self,
+        replay_name_or_path: str,
+        include_responses: bool = False,
+        include_card_desc: bool = False,
+        export_deck_player: Optional[int] = None,
+        save_deck_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        parsed = parse_yrp_file(
+            replay_name_or_path,
+            replay_dir=self.replay_dir,
+            db=self.db,
+            include_responses=include_responses,
+            include_card_desc=include_card_desc,
+        )
+        if export_deck_player is not None:
+            target = next((d for d in parsed["decks"] if d["player_index"] == int(export_deck_player)), None)
+            if target is None:
+                raise ValueError(f"Player index {export_deck_player} not found in replay decks.")
+            dname = save_deck_name or f"replay_{parsed['filename'][:-4]}_p{export_deck_player}"
+            saved_ydk = self.db.save_deck(
+                dname,
+                target["main_ids"],
+                target["extra_ids"],
+                [],
+                created_by=f"ygopro-mcp replay ({parsed['filename']})",
+            )
+            parsed["exported_deck"] = {
+                "player_index": target["player_index"],
+                "player_name": target["player_name"],
+                "saved_ydk_path": saved_ydk,
+                "main_count": target["main_count"],
+                "extra_count": target["extra_count"],
+            }
+        return parsed
 
     def wait_for_prompt(self, timeout_sec: float = 30.0, since_event_id: int = 0) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.1, min(timeout_sec, 120.0))
@@ -395,6 +557,13 @@ class YgoProClient:
         return new_deck
 
     def act(self, action: dict[str, Any], wait: bool = True, timeout_sec: float = 30.0) -> dict[str, Any]:
+        if isinstance(action, dict) and (action.get("surrender") is True or action.get("action") == "surrender"):
+            return self.surrender(
+                wait=wait,
+                timeout_sec=timeout_sec,
+                save_replay_name=action.get("save_replay_name"),
+                forfeit_match=bool(action.get("forfeit_match", False)),
+            )
         with self._cond:
             since_id = self.state._event_seq
             p = self.state.pending_prompt
@@ -533,7 +702,12 @@ class YgoProClient:
                     if stoc == StocMessage.GAME_MSG:
                         gm_id = parsed["game_msg"]
                         gm_parsed = parse_game_message(gm_id, parsed["data"])
-                        self.state.handle_game_message(gm_id, gm_parsed)
+                        if gm_id == GameMessage.SIBYL_REPLAY and gm_parsed.get("data"):
+                            self._handle_replay_bytes_locked(gm_parsed["data"])
+                        else:
+                            self.state.handle_game_message(gm_id, gm_parsed)
+                    elif stoc == StocMessage.REPLAY and parsed.get("data"):
+                        self._handle_replay_bytes_locked(parsed["data"])
                     else:
                         self.state.handle_stoc(parsed)
                         if stoc == StocMessage.CHANGE_SIDE and self.state.pending_prompt and self.current_deck:
@@ -652,3 +826,53 @@ class YgoProClient:
                         return build_ctos_response(struct.pack("<i", ch["index"]))
 
         return None
+
+    def _handle_replay_bytes_locked(self, raw_bytes: bytes) -> None:
+        self._raw_replays.append(raw_bytes)
+        gnum = max(1, self.state.match_score.get("game_number", 1))
+        summary: dict[str, Any] = {
+            "game_number": gnum,
+            "size_bytes": len(raw_bytes),
+        }
+        players: Optional[list[str]] = None
+        try:
+            parsed = parse_yrp_bytes(raw_bytes, db=self.db, include_responses=False)
+            players = parsed["players"]
+            summary.update({
+                "format": parsed["header"]["format"],
+                "version_hex": parsed["header"]["version_hex"],
+                "compressed": parsed["header"]["compressed"],
+                "datasize": parsed["header"]["datasize"],
+                "players": players,
+                "master_rule": parsed["params"]["master_rule"],
+                "response_count": parsed["response_count"],
+                "decks": [
+                    {
+                        "player_name": d["player_name"],
+                        "main_count": d["main_count"],
+                        "extra_count": d["extra_count"],
+                    }
+                    for d in parsed["decks"]
+                ],
+            })
+        except Exception as exc:
+            summary["parse_error"] = str(exc)
+
+        if self.auto_save_replay:
+            try:
+                saved_path = save_yrp_bytes(
+                    raw_bytes,
+                    replay_dir=self.replay_dir,
+                    players=players,
+                    game_number=gnum,
+                    update_last_replay=True,
+                )
+                summary["saved_path"] = str(saved_path.resolve())
+                summary["filename"] = saved_path.name
+            except Exception as exc:
+                summary["save_error"] = str(exc)
+
+        self.state.replays.append(summary)
+        self.state.last_replay = summary
+        label = summary.get("filename") or f"{len(raw_bytes)}B"
+        self.state.add_event("replay_saved", f"Captured duel replay: {label}", summary)

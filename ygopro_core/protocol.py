@@ -344,7 +344,7 @@ def parse_stoc_packet(msg_id: int, payload: bytes) -> dict[str, Any]:
         }
 
     if stoc == StocMessage.REPLAY:
-        return {"stoc": stoc, "name": "REPLAY", "size": len(payload)}
+        return {"stoc": stoc, "name": "REPLAY", "size": len(payload), "data": bytes(payload)}
 
     if stoc == StocMessage.TIME_LIMIT:
         player = r.read_u8()
@@ -1044,6 +1044,11 @@ def parse_game_message(gm_id: int, data: bytes) -> dict[str, Any]:
 
     if gm == GameMessage.SIBYL_CHAT:
         out["text"] = r.read_all_unicode()
+        return out
+
+    if gm == GameMessage.SIBYL_REPLAY:
+        out["size"] = len(data)
+        out["data"] = bytes(data)
         return out
 
     out["raw_hex"] = data.hex()

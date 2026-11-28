@@ -144,6 +144,8 @@ class DuelState:
             "game_results": [],
         }
         self.opponent_seen_cards: dict[int, CardInfo] = {}
+        self.replays: list[dict[str, Any]] = []
+        self.last_replay: Optional[dict[str, Any]] = None
 
         # Duel state
         self.reset_duel()
@@ -1959,6 +1961,8 @@ class DuelState:
             "pending_prompt": self.pending_prompt,
             "last_error": self.last_error,
             "retry_count": self.retry_count,
+            "replay_count": len(self.replays),
+            "last_replay": self.last_replay,
             "latest_event_id": self._event_seq,
             "events": new_events,
             "recent_chat": self.chat_log[-10:],
